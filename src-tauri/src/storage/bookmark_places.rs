@@ -62,13 +62,14 @@ pub(super) fn is_places(path: &Path, text: &str) -> bool {
 }
 
 /// True for a character that is kept out of labels, notes and titles: control characters and the
-/// invisible and direction-changing ones (zero-width, bidi marks and overrides, the byte order
-/// mark), which make look-alike names and misleading text.
+/// invisible and direction-changing ones (zero-width space, bidi marks and overrides, the byte
+/// order mark), which make look-alike names and misleading text. The zero-width joiner and
+/// non-joiner (U+200C, U+200D) are allowed: emoji sequences and some scripts need them.
 pub(super) fn is_hidden_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+            '\u{200B}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{206F}' | '\u{FEFF}'
         )
 }
@@ -1099,5 +1100,32 @@ mod tests {
         let b = summarized_keeping(&mut s, "agent-skills", &["skills", "llm"]);
         // The AI's "skills" is the label the bookmark has; no second one is added, "llm" is.
         assert_eq!(b.tags, vec!["agents", "llm", "prompting", "Skills"]);
+    }
+
+    #[test]
+    fn bookmark_places_a_zero_width_joiner_emoji_is_a_valid_label_and_kept_in_titles_and_notes() {
+        let emoji = "👩\u{200D}💻 dev";
+        let (mut s, _dir) = open_temp();
+        // An owner label and a rename with the emoji work, as on the base.
+        let l = s.create_label(None, emoji).unwrap();
+        s.rename_label(&l.base.id, "👨\u{200D}🚀 ops").unwrap();
+        // An imported tag, title and note keep it.
+        let file = parse(&[line(
+            "https://example.org/emoji",
+            &format!(r#","title":"{emoji}","note":"{emoji}","tags":["{emoji}"]"#),
+        )]);
+        assert_eq!(file.links[0].title.as_deref(), Some(emoji));
+        let d = only(&file);
+        assert_eq!(
+            (d.reason.as_deref(), d.tags.clone(), d.dropped),
+            (Some(emoji), vec![emoji.to_string()], 0)
+        );
+        s.start_import(&file, false).unwrap();
+        // An AI tag with it is kept in the summary, not refused as a whole.
+        let b = summarized_keeping(&mut s, "example.org/emoji", &[emoji, "llm"]);
+        assert!(b.tags.contains(&emoji.to_string()), "{:?}", b.tags);
+        // The zero-width space and the direction marks are still refused.
+        assert!(s.create_label(None, "a\u{200B}b").is_err());
+        assert!(s.create_label(None, "a\u{200F}b").is_err());
     }
 }

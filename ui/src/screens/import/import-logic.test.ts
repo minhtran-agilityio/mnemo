@@ -301,7 +301,11 @@ describe("Import from the bookmark-places list (ticket 204)", () => {
 
   it("puts the labels left out on the Done line", () => {
     const done = status({ state: "finished", tagsDropped: 2 });
-    expect(doneText(done)).toContain("2 labels left out");
+    const line = doneText(done);
+    expect(line).toContain("2 labels left out");
+    // Not blamed on the limit alone: a name that cannot be a label is a cause too.
+    expect(line).toContain("a link keeps at most 6");
+    expect(line).toContain("cannot be a label");
     expect(doneText(status({ state: "finished" }))).not.toContain("left out");
   });
 

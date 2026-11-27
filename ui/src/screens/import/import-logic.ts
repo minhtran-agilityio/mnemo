@@ -188,7 +188,7 @@ export function doneText(s: ImportStatus): string {
   if (s.notLinks > 0) parts.push(`${n(s.notLinks)} not links`);
   if (s.tagsDropped > 0)
     parts.push(
-      `${n(s.tagsDropped)} ${s.tagsDropped === 1 ? "label" : "labels"} left out (6 labels at most on a link)`,
+      `${n(s.tagsDropped)} ${s.tagsDropped === 1 ? "label" : "labels"} left out (a link keeps at most 6; a name that cannot be a label is left out too)`,
     );
   if (s.removed > 0) parts.push(`${n(s.removed)} deleted during the import`);
   return `${s.state === "stopped" ? "Import stopped" : "Import finished"}: ${parts.join(", ")}.`;
