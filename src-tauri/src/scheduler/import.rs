@@ -167,6 +167,9 @@ struct Inner {
     /// Held while an import change is written, read back and sent, so the events go out in the
     /// order of the changes (two workers never send an older count after a newer one).
     report: Mutex<()>,
+    /// The GitHub list as the owner checked it (`preview_places`): Import stores exactly this, so
+    /// a push to the repo between Check and Import changes nothing the owner did not see.
+    checked_places: Mutex<Option<ImportFile>>,
 }
 
 /// The import worker. Clones share one.
@@ -212,6 +215,7 @@ impl ImportWorker {
             deps,
             workers: Mutex::new(Workers::default()),
             report: Mutex::new(()),
+            checked_places: Mutex::new(None),
         });
         let weak: Weak<Inner> = Arc::downgrade(&inner);
         control.subscribe(Arc::new(move || {
@@ -321,6 +325,8 @@ impl ImportWorker {
     /// or a blank name. A name that is not `owner/name` is refused and nothing changes. Gives the
     /// name now saved.
     pub fn set_places_repo(&self, repo: Option<&str>) -> Result<Option<String>, SaveError> {
+        // Another repo means another list: what was checked no longer applies.
+        *self.checked_places() = None;
         match repo.map(str::trim).filter(|r| !r.is_empty()) {
             None => {
                 on_storage(self.store(), |s| {
@@ -355,15 +361,31 @@ impl ImportWorker {
         )?)
     }
 
-    /// What importing the GitHub list would do. Writes nothing.
-    pub fn preview_places(&self) -> Result<ImportPreview, SaveError> {
-        let file = self.read_places()?;
-        self.preview(&file)
+    fn checked_places(&self) -> MutexGuard<'_, Option<ImportFile>> {
+        self.0
+            .checked_places
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Reads the GitHub list again and imports it (`start`).
-    pub fn start_places(&self, with_summaries: bool) -> Result<ImportStatus, SaveError> {
+    /// What importing the GitHub list would do. Writes nothing. The list read is kept for
+    /// `start_places`.
+    pub fn preview_places(&self) -> Result<ImportPreview, SaveError> {
+        *self.checked_places() = None;
         let file = self.read_places()?;
+        let preview = self.preview(&file)?;
+        *self.checked_places() = Some(file);
+        Ok(preview)
+    }
+
+    /// Imports the GitHub list the owner checked (`start`): the very list `preview_places` read,
+    /// not a second read. Without a check, it reads the list first. The checked list is used once.
+    pub fn start_places(&self, with_summaries: bool) -> Result<ImportStatus, SaveError> {
+        let checked = self.checked_places().take();
+        let file = match checked {
+            Some(file) => file,
+            None => self.read_places()?,
+        };
         self.start(&file, with_summaries)
     }
 
@@ -2369,9 +2391,69 @@ mod tests {
                 (5, 4, 2)
             );
             assert_eq!(s.import.file_name, "links.jsonl");
+            // gh ran once, at Check: Import stores that list.
+            assert_eq!(*w.places.asked.lock().unwrap(), vec![REPO.to_string()]);
+        }
+
+        #[test]
+        fn the_places_import_stores_exactly_the_list_that_was_checked_not_a_second_read() {
+            let w = with_repo();
+            let preview = w.worker.preview_places().unwrap();
+            assert_eq!(preview.to_add, 5);
+            // The repo changes after Check: a different list is now what gh would give.
+            *w.places.answer.lock().unwrap() = Ok(
+                r#"{"id":"n","url":"https://example.org/new-since-check","title":"New"}"#.into(),
+            );
+            let s = w.worker.start_places(false).unwrap();
+            assert_eq!((s.import.added, s.import.found), (5, 9));
             assert_eq!(
-                *w.places.asked.lock().unwrap(),
-                vec![REPO.to_string(), REPO.to_string()]
+                w.places.asked.lock().unwrap().len(),
+                1,
+                "gh ran once, at Check"
+            );
+            let store = w.store.lock().unwrap();
+            let urls: Vec<String> = store
+                .list_bookmark_cards(&crate::storage::PageRequest {
+                    after: None,
+                    limit: 100,
+                })
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|b| b.url)
+                .collect();
+            assert!(
+                urls.iter().all(|u| !u.contains("new-since-check")),
+                "{urls:?}"
+            );
+        }
+
+        #[test]
+        fn the_checked_places_list_is_used_once_and_a_new_repo_or_a_failed_check_clears_it() {
+            let w = with_repo();
+            w.worker.preview_places().unwrap();
+            w.worker.start_places(false).unwrap();
+            // Used once: the next import without a check reads again.
+            *w.places.answer.lock().unwrap() = Ok(r#"{"url":"https://example.org/second"}"#.into());
+            let s = w.worker.start_places(false).unwrap();
+            assert_eq!(s.import.added, 1);
+            assert_eq!(w.places.asked.lock().unwrap().len(), 2);
+            // A check that fails leaves nothing to import from the one before.
+            w.worker.preview_places().unwrap();
+            *w.places.answer.lock().unwrap() = Err(GhProblem::SignedOut);
+            assert!(w.worker.preview_places().is_err());
+            *w.places.answer.lock().unwrap() = Ok(r#"{"url":"https://example.org/third"}"#.into());
+            assert_eq!(w.worker.start_places(false).unwrap().import.added, 1);
+            // A new repo name drops the checked list too.
+            w.worker.preview_places().unwrap();
+            w.worker
+                .set_places_repo(Some("example-owner/other-list"))
+                .unwrap();
+            *w.places.answer.lock().unwrap() = Ok(r#"{"url":"https://example.org/fourth"}"#.into());
+            w.worker.start_places(false).unwrap();
+            assert_eq!(
+                w.places.asked.lock().unwrap().last().map(String::as_str),
+                Some("example-owner/other-list")
             );
         }
 

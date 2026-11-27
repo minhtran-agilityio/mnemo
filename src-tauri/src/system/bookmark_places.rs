@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::ai::health::{install_dirs, is_executable};
 use crate::ai::limits::{IMPORT_MAX_FILE_BYTES, PLACES_GH_TIMEOUT};
 use crate::ai::process::{complete_text, run_bounded, Limits, ProcessError};
 
@@ -132,18 +133,40 @@ fn classify(stderr: &[u8]) -> GhProblem {
     }
 }
 
-/// Runs the local `gh`. `program` is `gh`; a test names a script instead.
+/// Where `gh` is looked for: in these folders in order, or at one fixed path (a test names a
+/// script).
+enum Program {
+    InDirs(Vec<PathBuf>),
+    #[cfg(test)]
+    At(PathBuf),
+}
+
+/// The first executable `gh` in `dirs` (absolute folders only), in order.
+fn locate_gh(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("gh"))
+        .find(|p| is_executable(p))
+}
+
+/// Runs the local `gh`.
 pub struct GhCli {
-    program: PathBuf,
+    program: Program,
     timeout: Duration,
     max_bytes: u64,
 }
 
 impl GhCli {
-    /// The `gh` on the path, with the timeout and the size cap of the config module.
+    /// The `gh` on PATH, then in the usual install folders (Homebrew, `/usr/local/bin`,
+    /// `~/.local/bin`), as the `claude` program is found: a Dock or launcher start has a short
+    /// PATH. The timeout and the size cap come from the config module.
     pub fn new() -> Self {
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        dirs.extend(install_dirs(std::env::var_os("HOME")));
         GhCli {
-            program: PathBuf::from("gh"),
+            program: Program::InDirs(dirs),
             timeout: PLACES_GH_TIMEOUT,
             max_bytes: IMPORT_MAX_FILE_BYTES,
         }
@@ -152,9 +175,18 @@ impl GhCli {
     #[cfg(test)]
     fn with(program: PathBuf, timeout: Duration, max_bytes: u64) -> Self {
         GhCli {
-            program,
+            program: Program::At(program),
             timeout,
             max_bytes,
+        }
+    }
+
+    /// The program to start, or `None` when `gh` is not installed.
+    fn program(&self) -> Option<PathBuf> {
+        match &self.program {
+            Program::InDirs(dirs) => locate_gh(dirs),
+            #[cfg(test)]
+            Program::At(p) => Some(p.clone()),
         }
     }
 }
@@ -168,7 +200,8 @@ impl Default for GhCli {
 impl PlacesSource for GhCli {
     fn read(&self, repo: &str) -> Result<String, GhProblem> {
         let repo = checked_repo(repo)?;
-        let mut command = Command::new(&self.program);
+        let program = self.program().ok_or(GhProblem::Missing)?;
+        let mut command = Command::new(program);
         // gh never asks a question or checks for updates: nobody could answer, and the call must
         // end by itself. The environment is otherwise gh's own; Mnemo reads none of it.
         command
@@ -210,6 +243,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     /// A script that stands in for gh: it writes `body` to stdout and `err` to stderr, then exits
     /// with `code`. It also writes its arguments, one per line, to `args.txt` beside it.
@@ -228,6 +262,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mnemo-places-gh-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn is_in(dir: &Path, found: &Option<PathBuf>) -> bool {
+        found.as_deref() == Some(dir.join("gh").as_path())
     }
 
     fn cli(program: PathBuf) -> GhCli {
@@ -354,5 +392,59 @@ mod tests {
             Err(GhProblem::BadRepo)
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bookmark_places_gh_is_found_in_path_order_then_the_install_folders() {
+        let (a, b, c) = (temp(), temp(), temp());
+        let put = |dir: &Path, mode: u32| {
+            let f = dir.join("gh");
+            fs::write(&f, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // The first folder holds a gh that cannot run: it is passed over.
+        put(&a, 0o644);
+        put(&b, 0o755);
+        put(&c, 0o755);
+        let dirs = vec![
+            a.clone(),
+            PathBuf::from("relative/dir"),
+            b.clone(),
+            c.clone(),
+        ];
+        let found = locate_gh(&dirs);
+        assert!(is_in(&b, &found), "{found:?}");
+        // PATH folders come before the install folders (the order `new` builds).
+        let found = locate_gh(&[c.clone(), b.clone()]);
+        assert!(is_in(&c, &found));
+        assert_eq!(locate_gh(&[a.clone(), temp()]), None);
+        assert_eq!(locate_gh(&[]), None);
+        for d in [a, b, c] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn bookmark_places_gh_reader_looks_in_the_usual_install_folders_after_path() {
+        // A Dock or Finder start has a short PATH: the Homebrew and local folders are searched too.
+        let GhCli {
+            program: Program::InDirs(dirs),
+            ..
+        } = GhCli::new()
+        else {
+            panic!("the app reader searches folders")
+        };
+        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let n = path_dirs.len();
+        // Every PATH folder comes first, then the install folders.
+        assert_eq!(&dirs[..n], &path_dirs[..]);
+        for install in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            assert!(
+                dirs[n..].iter().any(|d| d == Path::new(install)),
+                "{install}"
+            );
+        }
     }
 }

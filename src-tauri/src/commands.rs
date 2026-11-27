@@ -10,6 +10,7 @@ use crate::ai::bookmark_save::{self, BookmarkStore, SaveContext, SaveError, Save
 use crate::ai::claude::error_kind;
 use crate::ai::fetch::HttpReader;
 use crate::ai::health::{self, AiHealth};
+use crate::ai::limits::PLACES_REPO_SETTING;
 use crate::ai::models::{self, AiModelTable, ModelChoices, ModelError, ModelRow};
 use crate::ai::runner::AiError;
 use crate::ai::test_prompt;
@@ -477,6 +478,11 @@ fn write_setting(storage: &AppStorage, key: &str, value: &str) -> Result<(), App
     if key.starts_with(AI_CONTROL_KEY_PREFIX) {
         return Err(invalid_setting(
             "AI settings are changed in Settings > AI, not with this command.",
+        ));
+    }
+    if key == PLACES_REPO_SETTING {
+        return Err(invalid_setting(
+            "The GitHub repo is changed on the Import page, not with this command.",
         ));
     }
     if value.len() > MAX_VALUE_LEN {
@@ -1976,6 +1982,16 @@ mod tests {
         );
         // Other keys are not touched by the rule.
         write_setting(&state, "air_quality", "1").unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn set_setting_refuses_the_places_repo_key_so_only_the_import_page_checks_the_name() {
+        let (state, dir) = app_storage();
+        let err = write_setting(&state, PLACES_REPO_SETTING, "not a repo").unwrap_err();
+        assert_eq!(err.code, "invalid_setting");
+        assert!(err.message.contains("Import page"));
+        assert_eq!(read_setting(&state, PLACES_REPO_SETTING).unwrap(), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

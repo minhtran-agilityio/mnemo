@@ -51,11 +51,15 @@ export function repoSavedText(repo: string | null): string {
     : "Off. Save a repo name to read the list from GitHub.";
 }
 
+/** Why labels are left out of an import: every cause, since the count holds them all. */
+const DROPPED_WHY =
+  "a link keeps at most 6 labels and its category counts as one; a label name that is empty, too long or has hidden characters, a category more than 3 levels deep, and a label of the wrong kind are left out too";
+
 /** The Check step's note on labels left out, or null when none were. */
 export function droppedLine(tagsDropped: number): string | null {
   if (tagsDropped <= 0) return null;
   const n = tagsDropped.toLocaleString("en-US");
-  return `${n} ${tagsDropped === 1 ? "tag is" : "tags are"} left out: a link keeps at most 6 labels, and its category counts as one.`;
+  return `${n} ${tagsDropped === 1 ? "label is" : "labels are"} left out: ${DROPPED_WHY}.`;
 }
 
 /** The four steps, in order. */
@@ -184,7 +188,7 @@ export function doneText(s: ImportStatus): string {
   if (s.notLinks > 0) parts.push(`${n(s.notLinks)} not links`);
   if (s.tagsDropped > 0)
     parts.push(
-      `${n(s.tagsDropped)} ${s.tagsDropped === 1 ? "tag" : "tags"} left out (6 labels at most on a link)`,
+      `${n(s.tagsDropped)} ${s.tagsDropped === 1 ? "label" : "labels"} left out (6 labels at most on a link)`,
     );
   if (s.removed > 0) parts.push(`${n(s.removed)} deleted during the import`);
   return `${s.state === "stopped" ? "Import stopped" : "Import finished"}: ${parts.join(", ")}.`;

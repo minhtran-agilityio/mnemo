@@ -854,9 +854,23 @@ impl Storage {
         } else {
             usize::MAX
         };
+        // The names of the labels kept: an AI tag with the same name (ignoring case) is that
+        // label, even when a second label of the name exists elsewhere (a category label is a
+        // child of its parent, and a top label of the same name must not be added next to it).
+        let kept_names: HashSet<String> = if keeping {
+            let mut st = tx.prepare(TAGS_OF_BOOKMARK_SQL)?;
+            let rows = st.query_map([id], |r| r.get::<_, String>(1))?;
+            rows.map(|n| n.map(|n| n.to_lowercase()))
+                .collect::<Result<_, _>>()?
+        } else {
+            HashSet::new()
+        };
         for name in &tags {
             if room == 0 {
                 break;
+            }
+            if kept_names.contains(&name.to_lowercase()) {
+                continue;
             }
             if let Some(label_id) = top_label(&tx, now, name)? {
                 if keeping && keep.contains(&label_id) {

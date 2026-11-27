@@ -281,12 +281,15 @@ describe("Stop here", () => {
 });
 
 describe("Import from the bookmark-places list (ticket 204)", () => {
-  it("says how many tags are left out, or nothing when none are", () => {
+  it("says how many labels are left out and every cause, or nothing when none are", () => {
     expect(droppedLine(0)).toBeNull();
-    expect(droppedLine(1)).toBe(
-      "1 tag is left out: a link keeps at most 6 labels, and its category counts as one.",
-    );
-    expect(droppedLine(2)).toContain("2 tags are left out");
+    const one = droppedLine(1) ?? "";
+    expect(one).toContain("1 label is left out");
+    expect(droppedLine(2)).toContain("2 labels are left out");
+    // The limit is not the only cause: a bad name and a deep category are named too.
+    expect(one).toContain("at most 6 labels");
+    expect(one).toContain("hidden characters");
+    expect(one).toContain("more than 3 levels");
   });
 
   it("names the repo being read, or says the GitHub source is off", () => {
@@ -298,7 +301,7 @@ describe("Import from the bookmark-places list (ticket 204)", () => {
 
   it("puts the labels left out on the Done line", () => {
     const done = status({ state: "finished", tagsDropped: 2 });
-    expect(doneText(done)).toContain("2 tags left out");
+    expect(doneText(done)).toContain("2 labels left out");
     expect(doneText(status({ state: "finished" }))).not.toContain("left out");
   });
 

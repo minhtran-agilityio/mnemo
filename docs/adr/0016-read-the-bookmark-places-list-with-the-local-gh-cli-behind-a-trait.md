@@ -35,6 +35,10 @@ checks this). The repo name is a setting (`import_places_repo`), checked as `own
 installed, signed out, no access, timed out, too large, other); gh's own error text is read only to
 tell the causes apart and is never kept, logged or shown. A local `links.jsonl` goes through the
 same parser (`storage::bookmark_places`), picked by its name or by a first line that is a JSON object.
+`gh` is found like `claude` is: on PATH, then in the usual install folders (Homebrew, `/usr/local/bin`,
+`~/.local/bin`, shared with `ai::health::install_dirs`), because a Dock or Finder start has a short PATH.
+Import stores exactly the list read at Check (kept in the import worker, used once), so a push to the
+repo between Check and Import changes nothing the owner did not see.
 
 ## Why
 
@@ -43,6 +47,7 @@ is easy to test and to audit. The raw media type returns the file text, so no ba
 
 ## Consequences
 
+- The Homebrew path on macOS from a Dock start is **Unverified** (no macOS machine here).
 - The owner needs `gh` installed and signed in for the GitHub source; the file source needs nothing.
 - **Unverified:** the texts gh prints for a missing repo (HTTP 404) and a refused one (HTTP 403).
   The signed-out text and exit status 4 were seen on gh 2.97.0 with no network. Nothing may call the

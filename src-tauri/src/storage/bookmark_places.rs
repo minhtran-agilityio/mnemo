@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{params, OptionalExtension, Transaction};
-use serde::Deserialize;
+use serde_json::Value;
 
 use super::bookmarks::{top_label, MAX_REASON_CHARS, MAX_TAGS};
 use super::error::StorageError;
@@ -50,24 +50,6 @@ pub struct PlaceDetails {
     pub dropped: u32,
 }
 
-/// One line of the file, the fields the import uses. Unknown fields (`id`, `source`, `status`)
-/// are not read. A field of the wrong type makes the line a bad one.
-#[derive(Deserialize)]
-struct Record {
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    category: Option<String>,
-    #[serde(default)]
-    tags: Option<Vec<String>>,
-    #[serde(default)]
-    note: Option<String>,
-    #[serde(default)]
-    added: Option<String>,
-}
-
 /// True when `path` or the start of `text` says the file is a bookmark-places list rather than a
 /// browser export or one link per line: a `.jsonl` or `.ndjson` name, or a first line that is a
 /// JSON object.
@@ -79,11 +61,38 @@ pub(super) fn is_places(path: &Path, text: &str) -> bool {
     named || text.trim_start().starts_with('{')
 }
 
-/// The note as a reason: trimmed; none when blank or when it says "content unknown"; cut at the
-/// reason limit.
+/// True for a character that is kept out of labels, notes and titles: control characters and the
+/// invisible and direction-changing ones (zero-width, bidi marks and overrides, the byte order
+/// mark), which make look-alike names and misleading text.
+pub(super) fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}' | '\u{FEFF}'
+        )
+}
+
+/// A text of the list on one line: line breaks and tabs become spaces, other hidden characters
+/// are left out, and the ends are trimmed. `None` when nothing is left.
+fn plain_text(text: &str) -> Option<String> {
+    let text: String = text
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if is_hidden_char(c) => None,
+            c => Some(c),
+        })
+        .collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+/// The note as a reason: on one line; none when blank or when it says "content unknown" anywhere
+/// (ignoring case); cut at the reason limit.
 fn reason_of(note: Option<&str>) -> Option<String> {
-    let note = note?.trim();
-    if note.is_empty() || note.to_lowercase().starts_with("content unknown") {
+    let note = plain_text(note?)?;
+    if note.to_lowercase().contains("content unknown") {
         return None;
     }
     Some(note.chars().take(MAX_REASON_CHARS).collect())
@@ -185,19 +194,23 @@ fn category_path(category: &str) -> Result<Vec<String>, ()> {
 }
 
 /// The details of one record, with the labels cut to the limit: the category takes one place,
-/// the tags the rest.
-fn details_of(record: &Record, now: &str) -> PlaceDetails {
+/// the tags the rest. A field of the wrong type is left out and counted with the labels left out
+/// (`tags`, `category`) or ignored (`added`, `note`): the link itself is still imported.
+fn details_of(record: &serde_json::Map<String, Value>, now: &str) -> PlaceDetails {
+    let text = |key: &str| record.get(key).and_then(Value::as_str);
     let mut d = PlaceDetails {
-        created_at: added_utc(record.added.as_deref(), now),
-        reason: reason_of(record.note.as_deref()),
+        created_at: added_utc(text("added"), now),
+        reason: reason_of(text("note")),
         ..PlaceDetails::default()
     };
-    let raw = record.category.as_deref().map(str::trim).unwrap_or("");
-    if !raw.is_empty() {
-        match category_path(raw) {
+    match record.get("category") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(raw)) if raw.trim().is_empty() => {}
+        Some(Value::String(raw)) => match category_path(raw) {
             Ok(path) => d.category = path,
             Err(()) => d.dropped += 1,
-        }
+        },
+        Some(_) => d.dropped += 1,
     }
     let mut room = MAX_TAGS - usize::from(!d.category.is_empty());
     // The label the category ends in is one label: a tag of the same name is the same one.
@@ -207,15 +220,26 @@ fn details_of(record: &Record, now: &str) -> PlaceDetails {
         .map(|c| c.to_lowercase())
         .into_iter()
         .collect();
-    for tag in record.tags.as_deref().unwrap_or(&[]) {
-        let Ok(name) = clean_name(tag) else {
+    let tags: &[Value] = match record.get("tags") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(a)) => a,
+        Some(_) => {
+            d.dropped += 1;
+            &[]
+        }
+    };
+    for tag in tags {
+        let Some(Ok(name)) = tag.as_str().map(clean_name) else {
             d.dropped += 1;
             continue;
         };
-        // Past the limit a tag is only counted: nothing more is kept for it.
+        // A repeat is no label lost. Past the limit a new tag is only counted.
+        if !seen.insert(name.to_lowercase()) {
+            continue;
+        }
         if room == 0 {
             d.dropped += 1;
-        } else if seen.insert(name.to_lowercase()) {
+        } else {
             room -= 1;
             d.tags.push(name);
         }
@@ -224,20 +248,27 @@ fn details_of(record: &Record, now: &str) -> PlaceDetails {
 }
 
 /// The entries of the text, one per non-blank line, at most one past `max_entries`. A line that
-/// is not valid JSON, or has no `url`, becomes an entry with an empty link, which the check
-/// counts as not a link.
+/// is not a JSON object, or has no `url` that is a string, becomes an entry with an empty link,
+/// which the check counts as not a link.
 fn entries(text: &str, max_entries: usize, now: &str) -> Vec<Entry> {
     text.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .take(max_entries + 1)
-        .map(|line| match serde_json::from_str::<Record>(line) {
-            Ok(r) => Entry {
-                details: Some(details_of(&r, now)),
-                text: r.url.unwrap_or_default(),
-                title: r.title,
+        .map(|line| match serde_json::from_str::<Value>(line) {
+            Ok(Value::Object(record)) => Entry {
+                details: Some(details_of(&record, now)),
+                text: record
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                title: record
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .and_then(plain_text),
             },
-            Err(_) => Entry {
+            _ => Entry {
                 text: String::new(),
                 title: None,
                 details: None,
@@ -580,6 +611,8 @@ mod tests {
             "Content unknown",
             "content unknown.",
             "  CONTENT UNKNOWN - private repo ",
+            "Private link, content unknown",
+            "Saved from a thread (Content Unknown)",
         ] {
             assert_eq!(reason_of(Some(note)), None, "{note:?}");
         }
@@ -976,5 +1009,95 @@ mod tests {
         let view = s.start_import(&file, false).unwrap();
         assert_eq!((view.added, view.tags_dropped), (1, 1));
         assert_eq!(s.list_labels().unwrap().len(), (MAX_LABELS - 1) as usize);
+    }
+
+    #[test]
+    fn bookmark_places_a_repeated_tag_after_the_limit_is_not_counted_as_dropped() {
+        let tags = |list: &str| {
+            let file = parse(&[line(
+                "https://example.org/r",
+                &format!(r#","category":"Dev/Rust","tags":{list}"#),
+            )]);
+            only(&file).clone()
+        };
+        // Category + a..e fill the six places; a repeat (any case) loses no label.
+        let d = tags(r#"["a","b","c","d","e","a","B"]"#);
+        assert_eq!((d.tags.len(), d.dropped), (5, 0));
+        // A new tag past the limit is counted once, however often it repeats.
+        let d = tags(r#"["a","b","c","d","e","f","f","a"]"#);
+        assert_eq!((d.tags.len(), d.dropped), (5, 1));
+    }
+
+    #[test]
+    fn bookmark_places_a_wrongly_typed_optional_field_keeps_the_link_and_counts_the_labels_left_out(
+    ) {
+        let file = parse(&[
+            line(
+                "https://example.org/typed",
+                r#","title":"Kept","tags":"ai,tools","category":5,"added":1710408600,"note":["x"]"#,
+            ),
+            line(
+                "https://example.org/mixed",
+                r#","tags":["ok",7,null,{"a":1}]"#,
+            ),
+            line(
+                "https://example.org/nulls",
+                r#","tags":null,"category":null,"note":null,"added":null,"title":null"#,
+            ),
+        ]);
+        assert_eq!((file.found, file.not_links, file.links.len()), (3, 0, 3));
+        let d = only(&file).clone();
+        assert_eq!(file.links[0].title.as_deref(), Some("Kept"));
+        // The tags text and the category number are two labels left out; the rest is ignored.
+        assert_eq!((d.dropped, d.created_at, d.reason), (2, None, None));
+        assert!(d.tags.is_empty() && d.category.is_empty());
+        let mixed = file.links[1].details.as_ref().unwrap();
+        assert_eq!(
+            (mixed.tags.clone(), mixed.dropped),
+            (vec!["ok".to_string()], 3)
+        );
+        let nulls = file.links[2].details.as_ref().unwrap();
+        assert_eq!(nulls.dropped, 0);
+        // A url that is not a string is still not a link.
+        let bad = parse(&[r#"{"url":["https://example.org/"]}"#.to_string()]);
+        assert_eq!((bad.not_links, bad.links.len()), (1, 0));
+    }
+
+    #[test]
+    fn bookmark_places_control_and_invisible_characters_are_refused_in_labels_and_stripped_from_notes_and_titles(
+    ) {
+        let file = parse(&[line(
+            "https://example.org/h",
+            r#","title":"Pa\u202Eyp\u200Bal","note":"Line one\nline\ttwo\u0007 \u2066hidden\u2069","category":"A\u200B/B","tags":["ok","\u202Eevil","zero\u200Bwidth","bell\u0007"]"#,
+        )]);
+        let d = only(&file);
+        assert_eq!(file.links[0].title.as_deref(), Some("Paypal"));
+        assert_eq!(d.reason.as_deref(), Some("Line one line two hidden"));
+        // The category and three of the four tags are refused and counted.
+        assert!(d.category.is_empty());
+        assert_eq!((d.tags.clone(), d.dropped), (vec!["ok".to_string()], 4));
+        // Plain text with accents and other scripts is kept.
+        let file = parse(&[line(
+            "https://example.org/u",
+            r#","title":"Việt Nam – café","tags":["tiếng Việt","日本語"]"#,
+        )]);
+        assert_eq!(only(&file).tags.len(), 2);
+        assert_eq!(file.links[0].title.as_deref(), Some("Việt Nam – café"));
+    }
+
+    #[test]
+    fn bookmark_places_summary_does_not_add_a_second_label_of_the_name_of_the_category_label() {
+        let (mut s, _dir) = open_temp();
+        // The owner has a top label "Skills"; the import makes the child AI > Skills.
+        s.create_label(None, "Skills").unwrap();
+        s.start_import(&fixture_file(), false).unwrap();
+        let before = by_url(&s, "agent-skills");
+        assert_eq!(
+            before.labels.iter().filter(|t| t.name == "Skills").count(),
+            1
+        );
+        let b = summarized_keeping(&mut s, "agent-skills", &["skills", "llm"]);
+        // The AI's "skills" is the label the bookmark has; no second one is added, "llm" is.
+        assert_eq!(b.tags, vec!["agents", "llm", "prompting", "Skills"]);
     }
 }

@@ -156,6 +156,9 @@ export function renderImport(
   let source: Source = "file";
   let repo: string | null = null;
   let repoDraft = "";
+  /** Set once the owner types in the repo field or saves it: a late load of the saved name then
+   * must not replace what they did. */
+  let repoTouched = false;
   /** The Save repo call is going. */
   let repoBusy = false;
 
@@ -270,6 +273,7 @@ export function renderImport(
     const input = createTextInput(doc, { value: repoDraft });
     input.addEventListener("input", () => {
       repoDraft = input.value;
+      repoTouched = true;
     });
     input.disabled = repoBusy || v.busy;
     const save = createButton(doc, {
@@ -467,6 +471,7 @@ export function renderImport(
   function saveRepo(): void {
     if (repoBusy) return;
     repoBusy = true;
+    repoTouched = true;
     showProblem(null);
     setView({ kind: "pick", error: null, busy: false });
     deps
@@ -588,7 +593,7 @@ export function renderImport(
   deps
     .getPlacesRepo()
     .then((saved) => {
-      if (left) return;
+      if (left || repoTouched) return;
       repo = saved;
       repoDraft = saved ?? "";
       if (view.kind === "pick") render();

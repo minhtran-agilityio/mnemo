@@ -454,7 +454,7 @@ describe("Import page: the GitHub list (ticket 204)", () => {
     expect(deps.startPlaces).not.toHaveBeenCalled();
     expect(currentStep(container)).toContain("Check");
     expect(container.textContent).toContain("9 links found in links.jsonl");
-    expect(container.textContent).toContain("2 tags are left out");
+    expect(container.textContent).toContain("2 labels are left out");
     expect(hasButton(container, "Import 5 links")).toBe(true);
   });
 
@@ -550,5 +550,32 @@ describe("Import page: the GitHub list (ticket 204)", () => {
     await settle();
     expect(deps.previewImport).toHaveBeenCalledWith("/mock/folder/links.jsonl");
     expect(deps.previewPlaces).not.toHaveBeenCalled();
+  });
+
+  it("a late load of the saved repo does not replace what the owner typed or saved", async () => {
+    let load: (repo: string | null) => void = () => {};
+    const { container, deps } = setup({
+      getPlacesRepo: vi.fn(
+        () => new Promise<string | null>((resolve) => (load = resolve)),
+      ),
+      setPlacesRepo: vi.fn(async (repo: string | null) => repo),
+    });
+    await settle();
+    chooseGithub(container);
+    repoInput(container).value = "example-owner/typed-first";
+    repoInput(container).dispatchEvent(new Event("input"));
+    // The saved name arrives late, after the owner typed.
+    load("example-owner/old-saved");
+    await settle();
+    expect(repoInput(container).value).toBe("example-owner/typed-first");
+    expect(container.textContent).toContain("Off. Save a repo name");
+    button(container, "Save repo").click();
+    await settle();
+    expect(deps.setPlacesRepo).toHaveBeenCalledWith(
+      "example-owner/typed-first",
+    );
+    expect(container.textContent).toContain(
+      "Reading from example-owner/typed-first.",
+    );
   });
 });
