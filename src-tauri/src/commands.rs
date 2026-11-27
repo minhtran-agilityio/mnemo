@@ -3123,6 +3123,37 @@ pub async fn continue_import(app: tauri::AppHandle, id: String) -> Result<Import
     with_import(app, move |w| w.resume(&id)).await
 }
 
+/// The repo name saved for the GitHub list, or null while that import is off (the default).
+#[tauri::command]
+pub async fn get_places_repo(app: tauri::AppHandle) -> Result<Option<String>, AppError> {
+    with_import(app, |w| w.places_repo()).await
+}
+
+/// Saves the repo name (`owner/name`) for the GitHub list; null or a blank name turns it off.
+#[tauri::command]
+pub async fn set_places_repo(
+    app: tauri::AppHandle,
+    repo: Option<String>,
+) -> Result<Option<String>, AppError> {
+    with_import(app, move |w| w.set_places_repo(repo.as_deref())).await
+}
+
+/// Reads the bookmark-places list from GitHub through the local `gh` and says what an import would
+/// do. Stores nothing. Read-only: Mnemo never writes to the repo.
+#[tauri::command]
+pub async fn preview_places_import(app: tauri::AppHandle) -> Result<ImportPreview, AppError> {
+    with_import(app, |w| w.preview_places()).await
+}
+
+/// Reads the bookmark-places list from GitHub again and imports it, as `start_import` does.
+#[tauri::command]
+pub async fn start_places_import(
+    app: tauri::AppHandle,
+    with_summaries: bool,
+) -> Result<ImportStatus, AppError> {
+    with_import(app, move |w| w.start_places(with_summaries)).await
+}
+
 #[cfg(test)]
 mod import_command_tests {
     use super::*;

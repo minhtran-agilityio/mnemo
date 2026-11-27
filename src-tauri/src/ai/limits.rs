@@ -49,3 +49,10 @@ pub const IMPORT_MAX_TITLE_CHARS: usize = 600;
 pub const IMPORT_RETRY_FIRST: Duration = Duration::from_secs(5);
 /// The longest wait after faults in a row.
 pub const IMPORT_RETRY_MOST: Duration = Duration::from_secs(300);
+
+// ---- Import from the bookmark-places list (#204) ----
+
+/// How long the one `gh api` call may run before it is killed.
+pub const PLACES_GH_TIMEOUT: Duration = Duration::from_secs(30);
+/// The setting that holds the repo name (`owner/name`). Not set: the GitHub import is off.
+pub const PLACES_REPO_SETTING: &str = "import_places_repo";

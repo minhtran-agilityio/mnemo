@@ -4,6 +4,7 @@ import {
   confirmAction,
   countsText,
   doneText,
+  droppedLine,
   foundLine,
   foundText,
   importAction,
@@ -13,6 +14,8 @@ import {
   newer,
   percent,
   previewLines,
+  repoSavedText,
+  SOURCE_CHOICES,
   STEPS,
   stateText,
   stepOf,
@@ -26,6 +29,7 @@ const preview: ImportPreview = {
   repeatsInFile: 3,
   alreadySaved: 0,
   notLinks: 2,
+  tagsDropped: 0,
 };
 
 function status(over: Partial<ImportStatus> = {}): ImportStatus {
@@ -42,6 +46,7 @@ function status(over: Partial<ImportStatus> = {}): ImportStatus {
     repeatsInFile: 3,
     alreadySaved: 0,
     notLinks: 2,
+    tagsDropped: 0,
     done: 12,
     waiting: 36,
     failed: 2,
@@ -214,6 +219,7 @@ describe("Check step", () => {
       repeatsInFile: 0,
       alreadySaved: 0,
       notLinks: 0,
+      tagsDropped: 0,
     };
     expect(foundLine(p)).toBe("1 entry found in links.txt");
     expect(foundLine({ ...p, found: 1200 })).toBe(
@@ -271,5 +277,32 @@ describe("Stop here", () => {
     expect(mayStop(status())).toBe(true);
     expect(mayStop(status({ state: "paused", pausedBy: "closed" }))).toBe(true);
     expect(mayStop(status({ state: "finished" }))).toBe(false);
+  });
+});
+
+describe("Import from the bookmark-places list (ticket 204)", () => {
+  it("says how many tags are left out, or nothing when none are", () => {
+    expect(droppedLine(0)).toBeNull();
+    expect(droppedLine(1)).toBe(
+      "1 tag is left out: a link keeps at most 6 labels, and its category counts as one.",
+    );
+    expect(droppedLine(2)).toContain("2 tags are left out");
+  });
+
+  it("names the repo being read, or says the GitHub source is off", () => {
+    expect(repoSavedText("example-owner/example-links")).toBe(
+      "Reading from example-owner/example-links.",
+    );
+    expect(repoSavedText(null)).toContain("Off.");
+  });
+
+  it("puts the labels left out on the Done line", () => {
+    const done = status({ state: "finished", tagsDropped: 2 });
+    expect(doneText(done)).toContain("2 tags left out");
+    expect(doneText(status({ state: "finished" }))).not.toContain("left out");
+  });
+
+  it("offers a file and the GitHub list", () => {
+    expect(SOURCE_CHOICES.map((c) => c.value)).toEqual(["file", "github"]);
   });
 });

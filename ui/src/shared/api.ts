@@ -888,6 +888,8 @@ export interface ImportPreview {
   repeatsInFile: number;
   alreadySaved: number;
   notLinks: number;
+  /** Labels of the links to add that are left out (a link keeps at most 6 labels). */
+  tagsDropped: number;
 }
 
 /** Where an import stands. */
@@ -911,6 +913,8 @@ export interface ImportStatus {
   repeatsInFile: number;
   alreadySaved: number;
   notLinks: number;
+  /** Labels left out while the links were stored. */
+  tagsDropped: number;
   done: number;
   waiting: number;
   failed: number;
@@ -931,14 +935,20 @@ export interface ImportRetry {
   reason: ImportFault;
 }
 
-/** Asks the owner for a file of links (a browser bookmarks export or a text file). */
+/**
+ * Asks the owner for a file of links: a browser bookmarks export, a text file, or a links.jsonl
+ * file of the bookmark-places list (ticket 204).
+ */
 export async function pickImportFile(): Promise<string | null> {
   const { open } = await import("@tauri-apps/plugin-dialog");
   const picked = await open({
     directory: false,
     multiple: false,
     filters: [
-      { name: "Bookmarks or links", extensions: ["html", "htm", "txt"] },
+      {
+        name: "Bookmarks or links",
+        extensions: ["html", "htm", "txt", "jsonl"],
+      },
     ],
   });
   return typeof picked === "string" ? picked : null;
@@ -955,6 +965,28 @@ export function startImport(
   withSummaries: boolean,
 ): Promise<ImportStatus> {
   return invoke<ImportStatus>("start_import", { path, withSummaries });
+}
+
+/** The repo name saved for the GitHub list, or null while that import is off (the default). */
+export function getPlacesRepo(): Promise<string | null> {
+  return invoke<string | null>("get_places_repo");
+}
+
+/** Saves the repo name (owner/name) for the GitHub list; null or blank turns it off. */
+export function setPlacesRepo(repo: string | null): Promise<string | null> {
+  return invoke<string | null>("set_places_repo", { repo });
+}
+
+/** Reads the bookmark-places list from GitHub through gh and counts what an import would do. */
+export function previewPlacesImport(): Promise<ImportPreview> {
+  return invoke<ImportPreview>("preview_places_import");
+}
+
+/** Reads the GitHub list again and imports it; summaries follow as background work. */
+export function startPlacesImport(
+  withSummaries: boolean,
+): Promise<ImportStatus> {
+  return invoke<ImportStatus>("start_places_import", { withSummaries });
 }
 
 /** The newest import, or null when there was none. */

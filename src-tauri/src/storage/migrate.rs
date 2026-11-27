@@ -61,6 +61,10 @@ pub const MIGRATIONS: &[Migration] = &[
         number: 12,
         sql: include_str!("../../migrations/0012_imports.sql"),
     },
+    Migration {
+        number: 13,
+        sql: include_str!("../../migrations/0013_import_tags_dropped.sql"),
+    },
 ];
 
 /// Reads the schema version stored in the database (0 for a new file).
@@ -119,7 +123,7 @@ mod tests {
     fn real_migrations_set_the_version() {
         let mut c = mem();
         run(&mut c, MIGRATIONS).unwrap();
-        assert_eq!(current_version(&c).unwrap(), 12);
+        assert_eq!(current_version(&c).unwrap(), 13);
     }
 
     /// `run` skips every number at or below the stored version, so a gap that is filled
@@ -199,7 +203,7 @@ mod tests {
             err,
             StorageError::SchemaTooNew {
                 found: 99,
-                supported: 12
+                supported: 13
             }
         );
     }
@@ -393,7 +397,7 @@ mod tests {
         )
         .unwrap();
         run(&mut c, MIGRATIONS).unwrap();
-        assert_eq!(current_version(&c).unwrap(), 12);
+        assert_eq!(current_version(&c).unwrap(), 13);
         for t in KINDS.iter().chain(["item_link", "settings"].iter()) {
             assert!(table_exists(&c, t), "table {t} missing");
         }
@@ -415,7 +419,7 @@ mod tests {
         ))
         .unwrap();
         run(&mut c, MIGRATIONS).unwrap();
-        assert_eq!(current_version(&c).unwrap(), 12);
+        assert_eq!(current_version(&c).unwrap(), 13);
         let cols = columns(&c, "idea");
         for col in [
             "body",
@@ -694,7 +698,7 @@ mod tests {
         )
         .unwrap();
         run(&mut c, MIGRATIONS).unwrap();
-        assert_eq!(current_version(&c).unwrap(), 12);
+        assert_eq!(current_version(&c).unwrap(), 13);
         // The old row is kept, with no key until the step at open fills it.
         let key: Option<String> = c
             .query_row(
@@ -732,7 +736,7 @@ mod tests {
         ))
         .unwrap();
         run(&mut c, MIGRATIONS).unwrap();
-        assert_eq!(current_version(&c).unwrap(), 12);
+        assert_eq!(current_version(&c).unwrap(), 13);
         let (id, name, default): (String, String, i64) = c
             .query_row("SELECT id, name, is_default FROM folder", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -831,6 +835,38 @@ mod tests {
                 "INSERT INTO import_item (id, created_at, updated_at, import_id, bookmark_id, position, state)
                  VALUES ('i-again', ?1, ?1, 'r-running-None', 'b-old', 0, 'done')",
                 [T],
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn migration_13_adds_tags_dropped_to_imports_and_keeps_the_runs_built_by_migration_12() {
+        let mut c = mem();
+        let at = MIGRATIONS.iter().position(|m| m.number == 13).unwrap();
+        run(&mut c, &MIGRATIONS[..at]).unwrap();
+        c.execute(
+            "INSERT INTO import_run (id, created_at, updated_at, file_name, state, paused_by,
+                 with_summaries, found, added, repeats_in_file, already_saved, not_links)
+             VALUES ('r-old', ?1, ?1, 'links.txt', 'finished', NULL, 0, 3, 2, 1, 0, 0)",
+            [T],
+        )
+        .unwrap();
+        run(&mut c, MIGRATIONS).unwrap();
+        assert_eq!(current_version(&c).unwrap(), 13);
+        // The old run has no label left out; no existing column changed.
+        let (added, dropped): (i64, i64) = c
+            .query_row(
+                "SELECT added, tags_dropped FROM import_run WHERE id = 'r-old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((added, dropped), (2, 0));
+        // The count cannot be negative.
+        assert!(c
+            .execute(
+                "UPDATE import_run SET tags_dropped = -1 WHERE id = 'r-old'",
+                []
             )
             .is_err());
     }

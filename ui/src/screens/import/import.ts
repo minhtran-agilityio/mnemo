@@ -1,5 +1,8 @@
 // The Import bookmarks page (#29, LIB-03), reached from Bookmarks at #/import. Four steps, as in
-// the prototype: pick a file, check what it holds, import, done.
+// the prototype: pick a file, check what it holds, import, done. The first step has two sources
+// (ticket 204): a file (a browser export, a text file, or a links.jsonl of the bookmark-places list), or
+// that list read from GitHub by the core through the local gh command, from a repo name the owner
+// saves once. The GitHub source is off until a repo name is saved. The core does every read.
 //
 // The core reads the file and does all the work; this page only shows the core's answers and
 // sends the owner's choices. Check stores nothing: Cancel or "Choose another file" goes back with
@@ -13,11 +16,14 @@ import {
   buildText,
   createButton,
   createCheckbox,
+  createChoiceList,
   createConfirmDialog,
+  createField,
   createImportProgress,
   createImportSummary,
   createPageHeader,
   createStepIndicator,
+  createTextInput,
   type ImportProgressOptions,
   setImportProgress,
 } from "../../ds";
@@ -28,13 +34,21 @@ import {
 } from "../../shared/api";
 import {
   doneText,
+  droppedLine,
   ended,
   foundLine,
+  GITHUB_TEXT,
   newer,
   PAGE_CONTEXT,
   PAGE_TITLE,
   PICK_TEXT,
+  REPO_HINT,
+  REPO_LABEL,
+  repoSavedText,
   retryText,
+  SOURCE_CHOICES,
+  SOURCE_LEGEND,
+  type Source,
   STEPS,
   type Step,
   stateText,
@@ -47,6 +61,12 @@ export interface ImportDeps {
   pickImportFile(): Promise<string | null>;
   previewImport(path: string): Promise<ImportPreview>;
   startImport(path: string, withSummaries: boolean): Promise<ImportStatus>;
+  /** The repo name saved for the GitHub list, or null while it is off. */
+  getPlacesRepo(): Promise<string | null>;
+  setPlacesRepo(repo: string | null): Promise<string | null>;
+  /** Reads the GitHub list through gh and counts what an import would do. Stores nothing. */
+  previewPlaces(): Promise<ImportPreview>;
+  startPlaces(withSummaries: boolean): Promise<ImportStatus>;
   getImport(): Promise<ImportStatus | null>;
   pauseImport(id: string): Promise<ImportStatus>;
   continueImport(id: string): Promise<ImportStatus>;
@@ -56,13 +76,22 @@ export interface ImportDeps {
   backToBookmarks(): void;
 }
 
+/** What the owner picked to import: a file, or the GitHub list. */
+type From = { kind: "file"; path: string } | { kind: "github" };
+
 /** What the page shows. The one place it keeps its state. */
 type View =
   | { kind: "loading" }
-  | { kind: "pick"; error: string | null; busy: boolean }
+  | {
+      kind: "pick";
+      error: string | null;
+      /** A problem with the repo name the owner tried to save. */
+      repoError?: string | null;
+      busy: boolean;
+    }
   | {
       kind: "check";
-      path: string;
+      from: From;
       fileName: string;
       preview: ImportPreview | null;
       error: string | null;
@@ -123,6 +152,12 @@ export function renderImport(
   let pending = false;
   let withSummaries = true;
   let progress: HTMLElement | null = null;
+  /** The source chosen on the first step, the saved repo name, and the text typed in its field. */
+  let source: Source = "file";
+  let repo: string | null = null;
+  let repoDraft = "";
+  /** The Save repo call is going. */
+  let repoBusy = false;
 
   const back = createButton(doc, {
     label: "Back to Bookmarks",
@@ -200,6 +235,26 @@ export function renderImport(
   function pickStep(v: Extract<View, { kind: "pick" }>): HTMLElement {
     const box = doc.createElement("div");
     box.className = "import-pick";
+    const sources = createChoiceList(doc, {
+      legend: SOURCE_LEGEND,
+      name: "import-source",
+      choices: SOURCE_CHOICES,
+      value: source,
+      disabled: v.busy || repoBusy,
+      onChange: (value) => {
+        source = value;
+        setView({ kind: "pick", error: null, busy: false });
+      },
+    });
+    box.append(sources.element);
+    if (source === "github") box.append(...githubPart(v));
+    else box.append(...filePart(v));
+    if (v.error) box.append(buildBanner({ tone: "bad", message: v.error }));
+    return box;
+  }
+
+  /** The file source: what to pick, and the button that asks for the file. */
+  function filePart(v: Extract<View, { kind: "pick" }>): HTMLElement[] {
     const choose = createButton(doc, {
       label: "Choose a file",
       variant: "primary",
@@ -207,9 +262,42 @@ export function renderImport(
       disabled: v.busy,
       onClick: () => choose_file(),
     });
-    box.append(buildText(doc, { content: PICK_TEXT }), choose);
-    if (v.error) box.append(buildBanner({ tone: "bad", message: v.error }));
-    return box;
+    return [buildText(doc, { content: PICK_TEXT }), choose];
+  }
+
+  /** The GitHub source: the repo name field with Save repo, and Read from GitHub. */
+  function githubPart(v: Extract<View, { kind: "pick" }>): HTMLElement[] {
+    const input = createTextInput(doc, { value: repoDraft });
+    input.addEventListener("input", () => {
+      repoDraft = input.value;
+    });
+    input.disabled = repoBusy || v.busy;
+    const save = createButton(doc, {
+      label: "Save repo",
+      busy: repoBusy,
+      disabled: repoBusy || v.busy,
+      onClick: () => saveRepo(),
+    });
+    const field = createField(doc, {
+      label: REPO_LABEL,
+      control: input,
+      hint: REPO_HINT,
+      error: v.repoError ?? undefined,
+      action: save,
+    });
+    const read = createButton(doc, {
+      label: "Read from GitHub",
+      variant: "primary",
+      busy: v.busy,
+      disabled: repo === null || v.busy || repoBusy,
+      onClick: () => readGithub(),
+    });
+    return [
+      buildText(doc, { content: GITHUB_TEXT }),
+      field,
+      buildText(doc, { content: repoSavedText(repo), tone: "muted" }),
+      read,
+    ];
   }
 
   function checkStep(v: Extract<View, { kind: "check" }>): HTMLElement {
@@ -223,6 +311,9 @@ export function renderImport(
       },
     });
     const cancel = () => setView({ kind: "pick", error: null, busy: false });
+    // Another source or file: back to the first step for the GitHub list, the file picker again
+    // for a file.
+    const another = () => (v.from.kind === "file" ? choose_file() : cancel());
     if (v.preview === null && v.error === null) {
       return createImportSummary(doc, {
         fileName: v.fileName,
@@ -235,7 +326,7 @@ export function renderImport(
         fileName: v.fileName,
         state: "error",
         error: v.error ?? undefined,
-        onChooseAnother: () => choose_file(),
+        onChooseAnother: another,
         onCancel: cancel,
       });
     }
@@ -244,6 +335,9 @@ export function renderImport(
     const box = doc.createElement("div");
     box.className = "import-check";
     box.append(buildText(doc, { content: foundLine(p) }));
+    const dropped = droppedLine(p.tagsDropped);
+    if (dropped)
+      box.append(buildText(doc, { content: dropped, tone: "muted" }));
     box.append(
       createImportSummary(doc, {
         fileName: p.fileName,
@@ -255,8 +349,8 @@ export function renderImport(
           notLinks: p.notLinks,
         },
         slot: check.label,
-        onImport: () => begin(v.path),
-        onChooseAnother: () => choose_file(),
+        onImport: () => begin(v.from),
+        onChooseAnother: another,
         onCancel: cancel,
       }),
     );
@@ -301,6 +395,43 @@ export function renderImport(
     return box;
   }
 
+  /** Shows the Check step for `from` and has the core read it and count what it holds. */
+  function check(from: From, fileName: string): Promise<void> {
+    const shown: View = {
+      kind: "check",
+      from,
+      fileName,
+      preview: null,
+      error: null,
+      busy: false,
+    };
+    setView(shown);
+    const reading =
+      from.kind === "file"
+        ? deps.previewImport(from.path)
+        : deps.previewPlaces();
+    return reading.then(
+      (preview) => {
+        if (left || view.kind !== "check" || view.from !== from) return;
+        setView({
+          ...view,
+          preview,
+          fileName:
+            from.kind === "github"
+              ? `${preview.fileName} on GitHub`
+              : preview.fileName,
+        });
+      },
+      (error: unknown) => {
+        if (left || view.kind !== "check" || view.from !== from) return;
+        setView({
+          ...view,
+          error: `${errorMessage(error)} Nothing was imported.`,
+        });
+      },
+    );
+  }
+
   /** Asks for a file, then has the core read it and count what it holds. */
   function choose_file(): void {
     if (view.kind === "pick") setView({ ...view, busy: true, error: null });
@@ -314,28 +445,7 @@ export function renderImport(
           if (view.kind === "pick") setView({ ...view, busy: false });
           return;
         }
-        const fileName = baseName(path);
-        setView({
-          kind: "check",
-          path,
-          fileName,
-          preview: null,
-          error: null,
-          busy: false,
-        });
-        return deps.previewImport(path).then(
-          (preview) => {
-            if (left || view.kind !== "check" || view.path !== path) return;
-            setView({ ...view, preview, fileName: preview.fileName });
-          },
-          (error: unknown) => {
-            if (left || view.kind !== "check" || view.path !== path) return;
-            setView({
-              ...view,
-              error: `${errorMessage(error)} Nothing was imported.`,
-            });
-          },
-        );
+        return check({ kind: "file", path }, baseName(path));
       })
       .catch((error: unknown) => {
         if (left) return;
@@ -347,12 +457,48 @@ export function renderImport(
       });
   }
 
-  /** Imports the checked file. */
-  function begin(path: string): void {
+  /** Reads the GitHub list through gh (the core does it) and shows what it holds. */
+  function readGithub(): void {
+    showProblem(null);
+    void check({ kind: "github" }, "links.jsonl on GitHub");
+  }
+
+  /** Saves the repo name in the field; a blank name turns the GitHub source off. */
+  function saveRepo(): void {
+    if (repoBusy) return;
+    repoBusy = true;
+    showProblem(null);
+    setView({ kind: "pick", error: null, busy: false });
+    deps
+      .setPlacesRepo(repoDraft.trim() === "" ? null : repoDraft.trim())
+      .then((saved) => {
+        if (left) return;
+        repoBusy = false;
+        repo = saved;
+        repoDraft = saved ?? "";
+        setView({ kind: "pick", error: null, busy: false });
+      })
+      .catch((error: unknown) => {
+        if (left) return;
+        repoBusy = false;
+        setView({
+          kind: "pick",
+          error: null,
+          repoError: errorMessage(error),
+          busy: false,
+        });
+      });
+  }
+
+  /** Imports what was checked. */
+  function begin(from: From): void {
     if (view.kind !== "check" || view.busy) return;
     setView({ ...view, busy: true });
-    deps
-      .startImport(path, withSummaries)
+    const starting =
+      from.kind === "file"
+        ? deps.startImport(from.path, withSummaries)
+        : deps.startPlaces(withSummaries);
+    starting
       .then((s) => {
         if (left) return;
         show(s);
@@ -434,6 +580,23 @@ export function renderImport(
       if (!left)
         showProblem(
           `Mnemo will not show live progress. ${errorMessage(error)}`,
+        );
+    });
+
+  // The saved repo name decides whether the GitHub source can be read. A failed read leaves it
+  // off and says so on the page (honest failure).
+  deps
+    .getPlacesRepo()
+    .then((saved) => {
+      if (left) return;
+      repo = saved;
+      repoDraft = saved ?? "";
+      if (view.kind === "pick") render();
+    })
+    .catch((error: unknown) => {
+      if (!left)
+        showProblem(
+          `Mnemo could not read the saved GitHub repo. ${errorMessage(error)}`,
         );
     });
 

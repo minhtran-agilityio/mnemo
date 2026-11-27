@@ -346,7 +346,14 @@ pub fn save_link(ctx: &SaveContext<'_>, url: &str) -> Result<SaveResult, SaveErr
     match ctx.start_save(url)? {
         LinkSave::New(b, claim) => {
             log::info!("bookmark {} saved, reading the page", b.base.id);
-            summarize_from(ctx, b, &claim, Source::Page { keep_title: false }, true)
+            summarize_from(
+                ctx,
+                b,
+                &claim,
+                Source::Page { keep_title: false },
+                true,
+                false,
+            )
         }
         LinkSave::Duplicate(b) => {
             log::info!("bookmark {} is already saved, nothing was added", b.base.id);
@@ -367,6 +374,9 @@ pub fn summarize(
     id: &str,
     pasted: Option<&str>,
 ) -> Result<SaveResult, SaveError> {
+    // An imported link keeps what the import gave it (its title, tags, category and reason): the
+    // summary only adds to it (#204).
+    let imported = ctx.is_imported(id);
     let source = match pasted {
         Some(text) if text.trim().is_empty() => {
             return Err(SaveError::Invalid(
@@ -377,14 +387,14 @@ pub fn summarize(
         // An imported link keeps the title of the file (owner decision 1), also on "Summarize
         // later"; a link saved by pasting takes the page title as before.
         None => Source::Page {
-            keep_title: ctx.is_imported(id),
+            keep_title: imported,
         },
     };
     // Refused when the bookmark is done or already being read: a done summary is never lost to
     // a failed second run, and two runs never race on one bookmark.
     let (b, claim) = ctx.start(&mut |s| s.claim_bookmark_for_summary(id))?;
     // Only the first run of a save files the link: a later summary never moves a bookmark.
-    summarize_from(ctx, b, &claim, source, false)
+    summarize_from(ctx, b, &claim, source, false, imported)
 }
 
 /// The first summary of a link a file import stored link only (#29): it reads the page again, as
@@ -396,10 +406,18 @@ pub fn summarize(
 /// Refused, like `summarize`, when the bookmark is done or being read.
 pub fn summarize_import(ctx: &SaveContext<'_>, id: &str) -> Result<SaveResult, SaveError> {
     let (b, claim) = ctx.start(&mut |s| s.claim_bookmark_for_summary(id))?;
-    summarize_from(ctx, b, &claim, Source::Page { keep_title: true }, true)
+    summarize_from(
+        ctx,
+        b,
+        &claim,
+        Source::Page { keep_title: true },
+        true,
+        true,
+    )
 }
 
-/// Makes the summary of `b` for the run that holds `claim`. Every write names the claim
+/// Makes the summary of `b` for the run that holds `claim`; with `keep` (an imported link) the
+/// summary adds to the labels and the reason the bookmark has and removes none. Every write names the claim
 /// (`storage::bookmarks::Held`):
 /// - when the run lost it (the owner edited the bookmark, or deleted it) the run stops quietly
 ///   and gives the bookmark as it is now (a deleted one with its `deletedAt`), with no error;
@@ -412,6 +430,7 @@ fn summarize_from(
     claim: &ClaimToken,
     source: Source,
     file: bool,
+    keep: bool,
 ) -> Result<SaveResult, SaveError> {
     let id = b.base.id.clone();
     // A failed run from pasted text on a card that offers "Paste the text" (unreadable or not
@@ -421,7 +440,7 @@ fn summarize_from(
         (Source::Pasted(_), from @ (SummaryStatus::Unreadable | SummaryStatus::NotReached)) => from,
         _ => SummaryStatus::Pending,
     };
-    match summarize_claimed(ctx, b, claim, source, back, file) {
+    match summarize_claimed(ctx, b, claim, source, back, file, keep) {
         Ok(r) => Ok(r),
         Err(Stop::Lost(Some(b))) => {
             log::info!("bookmark {id}: changed by the owner during the summary, the run stopped");
@@ -467,6 +486,7 @@ fn summarize_claimed(
     source: Source,
     back: SummaryStatus,
     file: bool,
+    keep: bool,
 ) -> Result<SaveResult, Stop> {
     let id = b.base.id.clone();
     if !(ctx.ai_on)() {
@@ -513,7 +533,13 @@ fn summarize_claimed(
         .and_then(|o| parse(&o).map(|summary| (summary, file.then(|| parse_pick(&o)).flatten())));
     match run {
         Ok((summary, pick)) => result(
-            ctx.write(&mut |s| s.set_bookmark_summary_filed(&id, claim, &summary, pick.as_ref()))?,
+            ctx.write(&mut |s| {
+                if keep {
+                    s.set_imported_bookmark_summary(&id, claim, &summary, pick.as_ref())
+                } else {
+                    s.set_bookmark_summary_filed(&id, claim, &summary, pick.as_ref())
+                }
+            })?,
             None,
         ),
         Err(e) => {
@@ -1754,5 +1780,94 @@ mod tests {
         // The later run listed no folder names in its prompt.
         let last = w.runner.requests().pop().unwrap();
         assert!(last.prompt.contains("[]"), "{}", last.prompt);
+    }
+
+    /// An imported bookmark-places link (tags `agents`, category AI/Skills, a note as the reason)
+    /// that is still link only: the id of its bookmark.
+    fn places_link(w: &World) -> String {
+        let list = r#"{"id":"bp-1","url":"https://example.org/guides/agent-skills","title":"Guide","category":"AI/Skills","tags":["agents"],"note":"Clear walk-through","source":"made-up","added":"2025-03-14T09:30:00Z","status":"unread"}"#;
+        let path = w._dir.path().join("links.jsonl");
+        std::fs::write(&path, list).unwrap();
+        let limits = crate::storage::imports::ImportLimits {
+            max_file_bytes: 1 << 20,
+            max_entries: 100,
+            max_title_chars: 600,
+        };
+        let file = crate::storage::imports::read_import_file(&path, limits).unwrap();
+        let mut s = w.store.lock().unwrap();
+        s.start_import(&file, false).unwrap();
+        s.list_bookmark_cards(&crate::storage::PageRequest {
+            after: None,
+            limit: 10,
+        })
+        .unwrap()
+        .items[0]
+            .base
+            .id
+            .clone()
+    }
+
+    #[test]
+    fn bookmark_places_summarize_later_keeps_the_imported_tags_category_and_reason_and_adds_the_summary(
+    ) {
+        let w = World::new(FakeReader::page(), FakeResult::Valid(GOOD.into()));
+        let id = places_link(&w);
+        let got = w.run(|c| summarize(c, &id, None)).unwrap();
+        let b = got.bookmark;
+        assert_eq!(b.summary_status, Done);
+        assert_eq!(
+            b.summary.as_deref(),
+            Some("Each window gets a list of allowed commands.")
+        );
+        // The import's labels and note stay; the AI's tags are added next to them.
+        assert_eq!(
+            b.tags,
+            vec!["agents", "security", "Skills", "tauri"],
+            "kept: agents and the category label Skills"
+        );
+        assert_eq!(b.reason.as_deref(), Some("Clear walk-through"));
+        assert!(b.reason_is_guess);
+        // The title of the list stays, and the real date.
+        assert_eq!(b.title.as_deref(), Some("Guide"));
+        assert_eq!(b.base.created_at, "2025-03-14T09:30:00Z");
+    }
+
+    #[test]
+    fn bookmark_places_summary_from_pasted_text_keeps_the_imported_tags_and_the_reason() {
+        let w = World::new(
+            FakeReader::failing(FetchError::NotText),
+            FakeResult::Valid(GOOD.into()),
+        );
+        let id = places_link(&w);
+        let unreadable = w.run(|c| summarize(c, &id, None)).unwrap();
+        assert_eq!(unreadable.bookmark.summary_status, Unreadable);
+        let got = w.run(|c| summarize(c, &id, Some(PAGE))).unwrap();
+        assert_eq!(got.bookmark.summary_status, Done);
+        assert!(got.bookmark.tags.contains(&"agents".to_string()));
+        assert!(got.bookmark.tags.contains(&"Skills".to_string()));
+        assert_eq!(got.bookmark.reason.as_deref(), Some("Clear walk-through"));
+    }
+
+    #[test]
+    fn bookmark_places_summary_of_a_link_that_was_not_imported_still_makes_its_own_tags_and_reason()
+    {
+        let w = World::new(FakeReader::page(), FakeResult::Valid(GOOD.into()));
+        let saved = {
+            let mut s = w.store.lock().unwrap();
+            let LinkSave::New(b, _) = s.save_link_to_read("https://example.org/own").unwrap()
+            else {
+                panic!()
+            };
+            // Hand the claim back, as an old row left by a failed run is.
+            s.set_bookmark_status_at("2026-01-02T00:00:00Z", &b.base.id, Pending)
+                .unwrap();
+            b.base.id
+        };
+        let got = w.run(|c| summarize(c, &saved, None)).unwrap();
+        assert_eq!(got.bookmark.tags, vec!["security", "tauri"]);
+        assert_eq!(
+            got.bookmark.reason.as_deref(),
+            Some("It may matter for the command allow-list.")
+        );
     }
 }

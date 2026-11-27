@@ -12,6 +12,9 @@
 //! bookmark also gets an `import_item` (`waiting`); the scheduler (`scheduler::import`) makes
 //! the summaries as background work and writes each item's end here.
 //!
+//! A `links.jsonl` of the bookmark-places list (#204) is the third kind (`bookmark_places.rs`): the
+//! same check and the same counts, and each link also keeps its real date, its note as the reason,
+//! its category label and its tags.//!
 //! The import state survives a restart: `pause_running_imports_at`, at open, turns an import a
 //! closed app left running into paused (`closed`), with all its counts kept.
 
@@ -23,7 +26,8 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
-use super::bookmarks::{checked_link, insert_link_only_on, live_key_exists};
+use super::bookmark_places::{attach_labels, is_places, parse_places, PlaceDetails};
+use super::bookmarks::{checked_link, insert_link_on, live_key_exists};
 use super::error::StorageError;
 use super::items::invalid;
 use super::record::{now_iso, RecordBase};
@@ -135,10 +139,12 @@ impl ItemState {
 
 /// One link of a file, checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileLink {
+pub(super) struct FileLink {
     url: url::Url,
     key: Option<String>,
-    title: Option<String>,
+    pub(super) title: Option<String>,
+    /// What a bookmark-places record adds: date, reason and labels. `None` for the other files.
+    pub(super) details: Option<PlaceDetails>,
 }
 
 /// A file read and checked: its links in file order with the repeats inside the file left out,
@@ -151,7 +157,7 @@ pub struct ImportFile {
     pub found: u32,
     pub repeats_in_file: u32,
     pub not_links: u32,
-    links: Vec<FileLink>,
+    pub(super) links: Vec<FileLink>,
 }
 
 /// What an import would do, before anything is stored.
@@ -165,6 +171,10 @@ pub struct ImportPreview {
     pub repeats_in_file: u32,
     pub already_saved: u32,
     pub not_links: u32,
+    /// Labels of the links to add that are left out: tags past the limit of 6 labels on a link
+    /// (the category counts as one), and names that are not valid labels. Only a
+    /// bookmark-places list has any.
+    pub tags_dropped: u32,
 }
 
 /// One import as the Import screen shows it.
@@ -183,6 +193,8 @@ pub struct ImportView {
     pub repeats_in_file: u32,
     pub already_saved: u32,
     pub not_links: u32,
+    /// Labels left out while the links were stored (see `ImportPreview::tags_dropped`).
+    pub tags_dropped: u32,
     pub done: u32,
     pub waiting: u32,
     pub failed: u32,
@@ -213,7 +225,8 @@ const INSERT_ITEM_SQL: &str = "INSERT INTO import_item
          (id, created_at, updated_at, import_id, bookmark_id, position, state)
      VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6)";
 
-const SET_ADDED_SQL: &str = "UPDATE import_run SET added = ?2, already_saved = ?3 WHERE id = ?1";
+const SET_ADDED_SQL: &str =
+    "UPDATE import_run SET added = ?2, already_saved = ?3, tags_dropped = ?4 WHERE id = ?1";
 
 /// The import rows with their done, waiting, failed and removed counts, then `$tail`.
 macro_rules! select_runs {
@@ -221,7 +234,7 @@ macro_rules! select_runs {
         concat!(
             "SELECT r.id, r.created_at, r.updated_at, r.deleted_at, r.file_name, r.state,
                  r.paused_by, r.with_summaries, r.found, r.added, r.repeats_in_file,
-                 r.already_saved, r.not_links,
+                 r.already_saved, r.not_links, r.tags_dropped,
                  (SELECT count(*) FROM import_item i WHERE i.import_id = r.id AND i.state = 'done'),
                  (SELECT count(*) FROM import_item i WHERE i.import_id = r.id AND i.state = 'waiting'),
                  (SELECT count(*) FROM import_item i WHERE i.import_id = r.id AND i.state = 'failed'),
@@ -276,7 +289,7 @@ const PAUSE_RUNNING_SQL: &str =
 
 /// The text of the file at `path`: at most `max_bytes`, UTF-8. Every refusal is a plain
 /// `Invalid` message without the path.
-fn read_text(path: &Path, max_bytes: u64) -> Result<String, StorageError> {
+pub(super) fn read_text(path: &Path, max_bytes: u64) -> Result<String, StorageError> {
     let unreadable = || invalid("Mnemo could not read that file. Pick another file.".to_string());
     let meta = fs::metadata(path).map_err(|_| unreadable())?;
     if !meta.is_file() {
@@ -332,8 +345,13 @@ fn is_html(path: &Path, text: &str) -> bool {
         || head.starts_with("<dl")
 }
 
-/// One entry as the file gives it: the link text and the title, if any.
-type Entry = (String, Option<String>);
+/// One entry as the file gives it: the link text, the title if any, and what a bookmark-places
+/// record adds.
+pub(super) struct Entry {
+    pub(super) text: String,
+    pub(super) title: Option<String>,
+    pub(super) details: Option<PlaceDetails>,
+}
 
 /// Every non-blank line, trimmed, in file order, at most one past `max_entries` (so a file with
 /// more is refused without holding all of them). A blank line is not an entry.
@@ -342,7 +360,11 @@ fn text_entries(text: &str, max_entries: usize) -> Vec<Entry> {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .take(max_entries + 1)
-        .map(|l| (l.to_string(), None))
+        .map(|l| Entry {
+            text: l.to_string(),
+            title: None,
+            details: None,
+        })
         .collect()
 }
 
@@ -375,7 +397,11 @@ mod html {
                 }
                 let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 let title = (!title.is_empty()).then_some(title);
-                entries.push((href, title));
+                entries.push(Entry {
+                    text: href,
+                    title,
+                    details: None,
+                });
             }
         }
     }
@@ -429,7 +455,7 @@ mod html {
 
 /// Checks the entries of a file: links in order, repeats inside the file and entries that are
 /// not links skipped and counted.
-fn checked(
+pub(super) fn checked(
     file_name: String,
     entries: Vec<Entry>,
     max_entries: usize,
@@ -447,7 +473,12 @@ fn checked(
         not_links: 0,
         links: Vec::new(),
     };
-    for (text, title) in entries {
+    for Entry {
+        text,
+        title,
+        details,
+    } in entries
+    {
         let Ok((url, key)) = checked_link(&text) else {
             file.not_links += 1;
             continue;
@@ -458,7 +489,12 @@ fn checked(
             file.repeats_in_file += 1;
             continue;
         }
-        file.links.push(FileLink { url, key, title });
+        file.links.push(FileLink {
+            url,
+            key,
+            title,
+            details,
+        });
     }
     Ok(file)
 }
@@ -473,6 +509,10 @@ pub fn read_import_file(path: &Path, limits: ImportLimits) -> Result<ImportFile,
         .filter(|n| !n.trim().is_empty())
         .ok_or_else(|| invalid("Pick a file to import.".to_string()))?;
     let text = read_text(path, limits.max_file_bytes)?;
+    // A bookmark-places list (`links.jsonl`) is read by its own parser (#204).
+    if is_places(path, &text) {
+        return parse_places(file_name, &text, limits);
+    }
     let entries = if is_html(path, &text) {
         html::entries(&text, limits)
     } else {
@@ -517,10 +557,11 @@ fn view_row(r: &Row<'_>) -> rusqlite::Result<ImportView> {
         repeats_in_file: count(r, 10)?,
         already_saved: count(r, 11)?,
         not_links: count(r, 12)?,
-        done: count(r, 13)?,
-        waiting: count(r, 14)?,
-        failed: count(r, 15)?,
-        removed: count(r, 16)?,
+        tags_dropped: count(r, 13)?,
+        done: count(r, 14)?,
+        waiting: count(r, 15)?,
+        failed: count(r, 16)?,
+        removed: count(r, 17)?,
     })
 }
 
@@ -544,12 +585,15 @@ impl Storage {
     /// Writes nothing.
     pub fn preview_import(&self, file: &ImportFile) -> Result<ImportPreview, StorageError> {
         let mut already_saved = 0;
+        let mut tags_dropped = 0;
         for link in &file.links {
             if let Some(key) = &link.key {
                 if live_key_exists(&self.conn, key)? {
                     already_saved += 1;
+                    continue;
                 }
             }
+            tags_dropped += link.details.as_ref().map_or(0, |d| d.dropped);
         }
         Ok(ImportPreview {
             file_name: file.file_name.clone(),
@@ -558,6 +602,7 @@ impl Storage {
             repeats_in_file: file.repeats_in_file,
             already_saved,
             not_links: file.not_links,
+            tags_dropped,
         })
     }
 
@@ -606,7 +651,7 @@ impl Storage {
                 file.not_links
             ],
         )?;
-        let (mut added, mut already_saved) = (0u32, 0u32);
+        let (mut added, mut already_saved, mut tags_dropped) = (0u32, 0u32, 0u32);
         for link in &file.links {
             if let Some(key) = &link.key {
                 if live_key_exists(&tx, key)? {
@@ -614,13 +659,19 @@ impl Storage {
                     continue;
                 }
             }
-            let bookmark_id = insert_link_only_on(
+            let details = link.details.as_ref();
+            let bookmark_id = insert_link_on(
                 &tx,
                 now,
                 &link.url,
                 link.key.as_deref(),
                 link.title.as_deref(),
+                details.and_then(|d| d.created_at.as_deref()),
+                details.and_then(|d| d.reason.as_deref()),
             )?;
+            if let Some(d) = details {
+                tags_dropped += d.dropped + attach_labels(&tx, now, &bookmark_id, d)?;
+            }
             // Every link gets an item, so a bookmark is known as imported (its title is kept,
             // owner decision 1); without summaries it is link only from the start.
             let state = if with_summaries {
@@ -635,7 +686,10 @@ impl Storage {
             )?;
             added += 1;
         }
-        tx.execute(SET_ADDED_SQL, params![run.id, added, already_saved])?;
+        tx.execute(
+            SET_ADDED_SQL,
+            params![run.id, added, already_saved, tags_dropped],
+        )?;
         if with_summaries && added > 0 {
             tx.execute(
                 SET_STATE_SQL,
@@ -1048,7 +1102,8 @@ mod tests {
                 to_add: 4,
                 repeats_in_file: 1,
                 already_saved: 0,
-                not_links: 2
+                not_links: 2,
+                tags_dropped: 0
             }
         );
         assert_eq!(live_bookmarks(&s), 0);
