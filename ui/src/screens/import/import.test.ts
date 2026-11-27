@@ -453,7 +453,7 @@ describe("Import page: the GitHub list (ticket 204)", () => {
     expect(deps.previewPlaces).toHaveBeenCalled();
     expect(deps.startPlaces).not.toHaveBeenCalled();
     expect(currentStep(container)).toContain("Check");
-    expect(container.textContent).toContain("9 links found in links.jsonl");
+    expect(container.textContent).toContain("9 entries found in links.jsonl");
     expect(container.textContent).toContain("2 labels are left out");
     expect(hasButton(container, "Import 5 links")).toBe(true);
   });
