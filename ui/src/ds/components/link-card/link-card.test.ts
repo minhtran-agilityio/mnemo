@@ -1632,8 +1632,9 @@ for (const [name, build] of builders) {
     expect(button?.type).toBe("button");
     expect(button?.textContent).toBe(pho.title);
     expect(button?.tabIndex).toBe(0);
-    // One tab stop: the row or card itself is not focusable.
-    expect(box.tabIndex).not.toBe(0);
+    // One tab stop: the title button. The row or card alone is focusable by click, not by Tab
+    // (`createLinkView` picks the one row of a list that is a stop, see the roving tests).
+    expect(box.tabIndex).toBe(-1);
   });
 
   test(`${name}: without onOpen nothing is openable`, () => {
@@ -1686,6 +1687,272 @@ test("rows carry their actions in a trailing slot; none, no slot", () => {
     const none = make(document, pho, { actions: [] });
     expect(none.querySelector(".link-actions")).toBeNull();
   }
+});
+
+// Issue 232: Enter on the row or card, arrow keys, roving tabindex, a click on the Compact overlay.
+function press(el: Element, key: string): KeyboardEvent {
+  const event = new KeyboardEvent("keydown", {
+    key,
+    bubbles: true,
+    cancelable: true,
+  });
+  el.dispatchEvent(event);
+  return event;
+}
+
+for (const [name, build] of builders) {
+  test(`${name}: Enter on the focused box opens once; Enter on an action does not`, () => {
+    const opened: LinkItem[] = [];
+    const box = build({
+      onOpen: (i: LinkItem) => opened.push(i),
+      actions: actionButtons(document, () => {}),
+    });
+    expect(press(box, "Enter").defaultPrevented).toBe(true);
+    expect(opened).toEqual([pho]);
+    press(box.querySelector("button:not(.link-open)") as Element, "Enter");
+    expect(opened).toHaveLength(1);
+    // On the title button the key is the button's own: the keydown opens nothing by itself.
+    press(box.querySelector(".link-open") as Element, "Enter");
+    expect(opened).toHaveLength(1);
+  });
+
+  test(`${name}: a key other than Enter does nothing`, () => {
+    const opened: LinkItem[] = [];
+    const box = build({ onOpen: (i: LinkItem) => opened.push(i) });
+    press(box, " ");
+    press(box, "a");
+    expect(opened).toEqual([]);
+  });
+
+  test(`${name}: without onOpen, Enter opens nothing`, () => {
+    const box = build({});
+    expect(press(box, "Enter").defaultPrevented).toBe(false);
+  });
+}
+
+function view(kind: "list" | "compact", count = 5) {
+  const items = Array.from({ length: count }, (_, i) => ({
+    ...pho,
+    title: `Link ${i}`,
+  }));
+  const opened: string[] = [];
+  const root = createLinkView(document, kind, items, {
+    onOpen: (i) => opened.push(i.title),
+    actions: (i) => [createButton(document, { label: `Delete ${i.title}` })],
+  });
+  document.body.append(root);
+  const rows = Array.from(root.children) as HTMLElement[];
+  return { root, rows, opened };
+}
+
+for (const kind of ["list", "compact"] as const) {
+  test(`${kind} view: one Tab stop, the first row; the others and their buttons are -1`, () => {
+    const { root, rows } = view(kind, 500);
+    const stops = root.querySelectorAll(
+      '[tabindex="0"], button:not([tabindex="-1"])',
+    );
+    // The row, its title button and its one action: all of the first row, none of the other 499.
+    expect(Array.from(stops).every((s) => rows[0].contains(s))).toBe(true);
+    expect(rows[0].tabIndex).toBe(0);
+    expect(rows.slice(1).every((r) => r.tabIndex === -1)).toBe(true);
+    expect(rows[1].querySelector<HTMLElement>(".link-open")?.tabIndex).toBe(-1);
+    root.remove();
+  });
+
+  test(`${kind} view: ArrowDown and ArrowUp move focus and the Tab stop; the ends stay`, () => {
+    const { root, rows } = view(kind);
+    rows[0].focus();
+    expect(press(rows[0], "ArrowDown").defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(rows[1]);
+    expect(rows[1].tabIndex).toBe(0);
+    expect(rows[0].tabIndex).toBe(-1);
+    press(rows[1], "ArrowDown");
+    press(rows[2], "ArrowUp");
+    expect(document.activeElement).toBe(rows[1]);
+    press(rows[1], "ArrowUp");
+    expect(document.activeElement).toBe(rows[0]);
+    expect(press(rows[0], "ArrowUp").defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(rows[0]);
+    root.remove();
+  });
+
+  test(`${kind} view: arrows work from the title button, not from an action`, () => {
+    const { root, rows } = view(kind);
+    const title = rows[0].querySelector<HTMLElement>(
+      ".link-open",
+    ) as HTMLElement;
+    title.focus();
+    press(title, "ArrowDown");
+    expect(document.activeElement).toBe(rows[1]);
+    press(
+      rows[1].querySelector("button:not(.link-open)") as Element,
+      "ArrowDown",
+    );
+    expect(document.activeElement).toBe(rows[1]);
+    root.remove();
+  });
+
+  test(`${kind} view: focus that arrives by a click makes that row the Tab stop`, () => {
+    const { root, rows } = view(kind);
+    rows[3].focus();
+    expect(rows[3].tabIndex).toBe(0);
+    expect(rows[0].tabIndex).toBe(-1);
+    expect(rows[3].querySelector<HTMLElement>(".link-open")?.tabIndex).toBe(0);
+    root.remove();
+  });
+}
+
+test("standalone openable rows are one Tab stop each: the title button, not the row", () => {
+  for (const make of [createLinkRow, createCompactRow]) {
+    const ul = document.createElement("ul");
+    const rows = [0, 1, 2].map(() =>
+      make(document, pho, {
+        onOpen: () => {},
+        actions: actionButtons(document, () => {}),
+      }),
+    );
+    ul.append(...rows);
+    document.body.append(ul);
+    for (const r of rows) {
+      expect(r.tabIndex).toBe(-1);
+      expect(r.querySelector<HTMLElement>(".link-open")?.tabIndex).toBe(0);
+      // Focus does not turn a list the view does not own into a roving one.
+      r.focus();
+    }
+    expect(rows.map((r) => r.tabIndex)).toEqual([-1, -1, -1]);
+    expect(rows[0].querySelector<HTMLElement>(".link-open")?.tabIndex).toBe(0);
+    ul.remove();
+  }
+});
+
+test("ArrowDown, ArrowUp, Home and End work on standalone rows too", () => {
+  const ul = document.createElement("ul");
+  const rows = [0, 1, 2].map(() =>
+    createCompactRow(document, pho, { onOpen: () => {} }),
+  );
+  ul.append(...rows);
+  document.body.append(ul);
+  rows[1].focus();
+  press(rows[1], "End");
+  expect(document.activeElement).toBe(rows[2]);
+  press(rows[2], "Home");
+  expect(document.activeElement).toBe(rows[0]);
+  ul.remove();
+});
+
+test("Home and End jump to the first and last row; PageDown is not handled", () => {
+  const { root, rows } = view("list", 6);
+  rows[2].focus();
+  expect(press(rows[2], "End").defaultPrevented).toBe(true);
+  expect(document.activeElement).toBe(rows[5]);
+  expect(rows[5].tabIndex).toBe(0);
+  press(rows[5], "Home");
+  expect(document.activeElement).toBe(rows[0]);
+  expect(press(rows[0], "PageDown").defaultPrevented).toBe(false);
+  root.remove();
+});
+
+test("Enter ignores a repeat and a modifier; Enter with Shift still opens", () => {
+  const opened: LinkItem[] = [];
+  const row = createCompactRow(document, pho, {
+    onOpen: (i) => opened.push(i),
+  });
+  const key = (init: KeyboardEventInit) =>
+    row.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+        ...init,
+      }),
+    );
+  key({ repeat: true });
+  key({ ctrlKey: true });
+  key({ metaKey: true });
+  key({ altKey: true });
+  expect(opened).toEqual([]);
+  key({});
+  expect(opened).toHaveLength(1);
+});
+
+test("a removed Tab stop row leaves one Tab stop in the list", async () => {
+  for (const kind of ["list", "compact"] as const) {
+    const { root, rows } = view(kind);
+    expect(rows[0].tabIndex).toBe(0);
+    rows[0].remove();
+    await Promise.resolve();
+    const stops = Array.from(root.children).filter(
+      (r) => (r as HTMLElement).tabIndex === 0,
+    );
+    expect(stops).toEqual([rows[1]]);
+    // Moving the stop and removing that row repairs it too.
+    rows[3].focus();
+    rows[3].remove();
+    await Promise.resolve();
+    expect(
+      Array.from(root.children).filter(
+        (r) => (r as HTMLElement).tabIndex === 0,
+      ),
+    ).toEqual([rows[1]]);
+    root.remove();
+  }
+});
+
+test("a row or an action added later is not an extra Tab stop", async () => {
+  const { root, rows } = view("compact");
+  const extra = createCompactRow(
+    document,
+    { ...pho, title: "Added" },
+    {
+      onOpen: () => {},
+      actions: [createButton(document, { label: "Delete" })],
+    },
+  );
+  root.append(extra);
+  const late = createButton(document, { label: "Late" });
+  rows[2].querySelector(".link-actions-box")?.append(late);
+  await Promise.resolve();
+  expect(extra.tabIndex).toBe(-1);
+  expect(extra.querySelector<HTMLElement>(".link-open")?.tabIndex).toBe(-1);
+  expect(
+    extra.querySelector<HTMLElement>(".link-actions button")?.tabIndex,
+  ).toBe(-1);
+  expect(late.tabIndex).toBe(-1);
+  expect(rows[0].tabIndex).toBe(0);
+  root.remove();
+});
+
+test("the card is focusable by script and click, not a Tab stop", () => {
+  const card = createLinkCard(document, pho, { onOpen: () => {} });
+  expect(card.tabIndex).toBe(-1);
+  expect(card.hasAttribute("tabindex")).toBe(true);
+  expect(press(card, "ArrowDown").defaultPrevented).toBe(false);
+});
+
+test("compact: a click on the actions overlay outside a button opens; on a button it does not", () => {
+  const opened: LinkItem[] = [];
+  const row = createCompactRow(
+    document,
+    { ...pho, saved: "27 Nov 2026" },
+    {
+      onOpen: (i) => opened.push(i),
+      actions: actionButtons(document, () => {}),
+    },
+  );
+  row.querySelector<HTMLElement>(".link-actions-box")?.click();
+  expect(opened).toHaveLength(1);
+  row.querySelector<HTMLElement>(".link-actions")?.click();
+  expect(opened).toHaveLength(2);
+  row.querySelector<HTMLElement>(".dom")?.click();
+  row.querySelector<HTMLElement>(".row-meta")?.click();
+  expect(opened).toHaveLength(4);
+  row.querySelector<HTMLElement>(".link-actions button")?.click();
+  expect(opened).toHaveLength(4);
+});
+
+test("the focus ring of a focused card is drawn", () => {
+  const css = readFileSync(resolve(__dirname, "link-card.css"), "utf8");
+  expect(css).toMatch(/\.lcard\[data-openable\]:focus-visible/);
 });
 
 test("a row without onOpen stays focusable, as before", () => {

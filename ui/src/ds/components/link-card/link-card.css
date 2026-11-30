@@ -553,6 +553,7 @@
   outline: none;
 }
 
+.lcard[data-openable]:focus-visible,
 .lcard[data-openable]:has(.link-open:focus-visible),
 .lcard[data-openable].is-focus {
   outline: var(--focus-ring) solid var(--accent);
