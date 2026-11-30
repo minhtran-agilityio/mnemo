@@ -17,6 +17,10 @@
 // Issue 205: open a link and per-item actions in all three views (`onOpen`, `actions`). With
 // `onOpen` the title is a real button (the main control: Tab, Enter and Space reach it), and a click
 // anywhere else on the row or card opens too, except on an action or another control.
+// Issue 232: Enter on a focused row or card opens it; ArrowDown and ArrowUp move between the rows
+// of a List or Compact view (a roving tabindex: one Tab stop in the list, in `createLinkView`); in
+// Compact a click on the actions overlay outside a button, where it covers the site and the date,
+// opens too.
 import { BookmarkCheck, Clock, Folder, Link, PowerOff } from "lucide";
 import { createIcon } from "../../icon";
 import { createListRow } from "../list-row/list-row";
@@ -161,10 +165,43 @@ const MAX_TAGS = 6;
 /** Controls inside an openable row or card that a click must not turn into "open". */
 const OWN_CONTROL = ".link-actions, .lcard-action, a, button:not(.link-open)";
 
+/** The controls of a row that are Tab stops: the title button and the actions' buttons and links. */
+const ROW_STOPS = ".link-open, .link-actions button, .link-actions a";
+
+/** Makes a row the one Tab stop of its list (`on`), or takes it out of the Tab order. */
+function setRowStop(row: HTMLElement, on: boolean): void {
+  row.tabIndex = on ? 0 : -1;
+  for (const el of row.querySelectorAll<HTMLElement>(ROW_STOPS)) {
+    if (on) el.removeAttribute("tabindex");
+    else el.tabIndex = -1;
+  }
+}
+
+/** The openable List and Compact rows next to a row, itself included, in order. */
+function rowsOf(row: HTMLElement): HTMLElement[] {
+  const list = row.parentElement;
+  return list
+    ? Array.from(list.children).filter(
+        (c): c is HTMLElement =>
+          c instanceof HTMLElement &&
+          c.dataset.openable === "true" &&
+          c.matches(".link-row, .compact-row"),
+      )
+    : [];
+}
+
+/** A roving tabindex: `current` is the list's one Tab stop, the other rows are not. */
+function rove(current: HTMLElement): void {
+  for (const row of rowsOf(current)) setRowStop(row, row === current);
+}
+
 /**
  * Makes a row or card openable: its title text becomes a button (the main control), and a click on
  * the box opens too, unless it lands on an action or another control. One handler on the box, so a
- * click on the title button opens once.
+ * click on the title button opens once. Enter on the focused box itself opens (Enter and Space on
+ * the title button click it, so one key press opens once). A List or Compact row also takes
+ * ArrowDown and ArrowUp, on the row or its title button, to move focus to the next or previous row
+ * (issue 232).
  */
 function makeOpenable(
   box: HTMLElement,
@@ -185,7 +222,12 @@ function makeOpenable(
     const target = event.target as Element | null;
     // Another control only counts when it is inside this box, not a wrapper around it.
     const own = target?.closest(OWN_CONTROL);
-    if (own && box.contains(own)) return;
+    // The empty part of a row's action slot (its gaps, and the Compact overlay where it covers the
+    // site and the date) belongs to the row: only a button or a link in it is not "open".
+    const emptySlot =
+      own?.matches(".link-actions") === true &&
+      (target === own || target?.matches(".link-actions-box") === true);
+    if (own && !emptySlot && box.contains(own)) return;
     // A click from the title button (Enter, Space or the pointer on it) always opens. On the rest of
     // the box, the owner selecting text is not a request to open.
     if (!target?.closest(".link-open")) {
@@ -199,6 +241,33 @@ function makeOpenable(
     }
     onOpen(item);
   });
+  const isRow = box.matches(".link-row, .compact-row");
+  box.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented) return;
+    const target = event.target as Element | null;
+    if (event.key === "Enter" && target === box) {
+      event.preventDefault();
+      onOpen(item);
+      return;
+    }
+    if (!isRow || (event.key !== "ArrowDown" && event.key !== "ArrowUp"))
+      return;
+    if (target !== box && !target?.matches(".link-open")) return;
+    const rows = rowsOf(box);
+    const to = rows[rows.indexOf(box) + (event.key === "ArrowDown" ? 1 : -1)];
+    if (!to) return;
+    event.preventDefault();
+    to.focus();
+  });
+  if (isRow) {
+    // The row the owner reaches (click, key, script) becomes the list's one Tab stop.
+    box.addEventListener("focusin", () => {
+      if (box.tabIndex !== 0) rove(box);
+    });
+  } else {
+    // A card is focused by a click, not by Tab (its title button is the stop), so Enter reaches it.
+    box.tabIndex = -1;
+  }
 }
 
 /**
@@ -562,8 +631,6 @@ export function createLinkRow(
     title: item.title,
     sub: summary ?? noSummaryText(item),
     icon: Link,
-    // An openable row is reached by its title button, so the row itself is not a second tab stop.
-    focusable: !options.onOpen,
   });
   row.classList.add("link-row");
   if (options.forceState) row.classList.add(`is-${options.forceState}`);
@@ -616,7 +683,7 @@ export function createCompactRow(
   li.className = "compact-row";
   if (options.forceState) li.classList.add(`is-${options.forceState}`);
   li.dataset.status = linkStatus(item);
-  li.tabIndex = options.onOpen ? -1 : 0;
+  li.tabIndex = 0;
   const title = textEl(doc, "span", "row-title", item.title);
   title.title = item.title;
   li.append(title);
@@ -691,5 +758,8 @@ export function createLinkView(
         : createCompactRow(doc, i, per(i)),
     ),
   );
+  // One Tab stop in the list: the first row. The arrow keys, or a click, move it.
+  const first = ul.firstElementChild;
+  if (options.onOpen && first instanceof HTMLElement) rove(first);
   return ul;
 }
