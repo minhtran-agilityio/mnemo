@@ -125,6 +125,14 @@ describe("Import page", () => {
     expect(deps.backToBookmarks).toHaveBeenCalled();
   });
 
+  it("the line under the title does not say the list comes from a browser", async () => {
+    const { container } = setup();
+    await settle();
+    const line = container.querySelector(".context")?.textContent ?? "";
+    expect(line).toContain("Bring your old pile of links.");
+    expect(line.toLowerCase()).not.toContain("browser");
+  });
+
   it("checks the file before anything is stored and shows its counts", async () => {
     const { container, deps } = setup();
     await settle();
@@ -285,7 +293,7 @@ describe("Import page", () => {
     expect(deps.stopImport).toHaveBeenCalledWith("imp-1");
     expect(currentStep(container)).toContain("Done");
     expect(container.textContent).toContain("Import stopped:");
-    expect(hasButton(container, "Import another file")).toBe(true);
+    expect(hasButton(container, "Import again")).toBe(true);
   });
 
   it("Keep importing in the Stop here confirm stops nothing", async () => {
@@ -319,7 +327,7 @@ describe("Import page", () => {
     if (!dialog) throw new Error("no confirm dialog");
     button(dialog, "Stop here").click();
     await settle();
-    button(container, "Import another file").click();
+    button(container, "Import again").click();
     button(container, "Choose a file").click();
     await settle();
     await settle();
@@ -472,6 +480,33 @@ describe("Import page: the GitHub list (ticket 204)", () => {
     expect(deps.startPlaces).toHaveBeenCalledWith(true);
     expect(deps.startImport).not.toHaveBeenCalled();
     expect(currentStep(container)).toContain("Import");
+  });
+
+  it("Done after a GitHub import offers Import again, which goes back to the first step", async () => {
+    const { container, emit } = setup({
+      getPlacesRepo: vi.fn(async () => "example-owner/example-links"),
+    });
+    await settle();
+    chooseGithub(container);
+    button(container, "Read from GitHub").click();
+    await settle();
+    await settle();
+    button(container, "Import 5 links").click();
+    await settle();
+    emit(
+      status({
+        fileName: "links.jsonl",
+        state: "finished",
+        done: 5,
+        waiting: 0,
+        added: 5,
+      }),
+    );
+    expect(currentStep(container)).toContain("Done");
+    expect(hasButton(container, "Import again")).toBe(true);
+    expect(container.textContent).not.toContain("another file");
+    button(container, "Import again").click();
+    expect(currentStep(container)).toContain("Pick");
   });
 
   it("shows one line with the reason when gh fails, and that nothing was imported", async () => {

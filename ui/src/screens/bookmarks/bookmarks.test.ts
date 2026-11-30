@@ -103,14 +103,22 @@ const button = (root: ParentNode, name: string) =>
     (b) => b.textContent?.trim() === name,
   );
 
-test("Import from a browser in the header opens the Import bookmarks page", async () => {
+test("Import bookmarks in the header opens the Import bookmarks page", async () => {
   const { d } = deps();
   const { box } = mount(d);
   await Promise.resolve();
-  const open = button(box, "Import from a browser");
-  if (!open) throw new Error("no Import from a browser button");
+  const open = button(box, "Import bookmarks");
+  if (!open) throw new Error("no Import bookmarks button");
   open.click();
   expect(d.openImport).toHaveBeenCalledOnce();
+});
+
+test("the header button does not say the list comes from a browser", async () => {
+  const { d } = deps();
+  const { box } = mount(d);
+  await Promise.resolve();
+  expect(button(box, "Import from a browser")).toBeUndefined();
+  expect(box.textContent?.toLowerCase()).not.toContain("from a browser");
 });
 
 // ---- logic ----

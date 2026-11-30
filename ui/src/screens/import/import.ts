@@ -384,7 +384,7 @@ export function renderImport(
     if (status)
       box.append(buildText(doc, { content: stateText(status), tone: "muted" }));
     const again = createButton(doc, {
-      label: "Import another file",
+      label: "Import again",
       onClick: () => setView({ kind: "pick", error: null, busy: false }),
     });
     const open = createButton(doc, {
