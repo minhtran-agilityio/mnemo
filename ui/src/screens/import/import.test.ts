@@ -15,6 +15,7 @@ const preview: ImportPreview = {
   repeatsInFile: 3,
   alreadySaved: 0,
   notLinks: 2,
+  tagsDropped: 0,
 };
 
 function status(over: Partial<ImportStatus> = {}): ImportStatus {
@@ -31,6 +32,7 @@ function status(over: Partial<ImportStatus> = {}): ImportStatus {
     repeatsInFile: 3,
     alreadySaved: 0,
     notLinks: 2,
+    tagsDropped: 0,
     done: 0,
     waiting: 50,
     failed: 0,
@@ -50,6 +52,20 @@ function setup(over: Partial<ImportDeps> = {}) {
     previewImport: vi.fn(async () => preview),
     startImport: vi.fn(async (_p: string, withSummaries: boolean) =>
       status({ withSummaries }),
+    ),
+    getPlacesRepo: vi.fn(async () => null),
+    setPlacesRepo: vi.fn(async (repo: string | null) => repo),
+    previewPlaces: vi.fn(async () => ({
+      ...preview,
+      fileName: "links.jsonl",
+      found: 9,
+      toAdd: 5,
+      repeatsInFile: 0,
+      notLinks: 4,
+      tagsDropped: 2,
+    })),
+    startPlaces: vi.fn(async (withSummaries: boolean) =>
+      status({ withSummaries, fileName: "links.jsonl" }),
     ),
     getImport: vi.fn(async () => null),
     pauseImport: vi.fn(async () =>
@@ -375,5 +391,191 @@ describe("Import page helpers", () => {
     expect(
       progressOptions(status({ done: 5, waiting: 40, failed: 5 }), false).total,
     ).toBe(50);
+  });
+});
+
+describe("Import page: the GitHub list (ticket 204)", () => {
+  function chooseGithub(container: HTMLElement): void {
+    const radio = container.querySelector<HTMLInputElement>(
+      'input[type="radio"][value="github"]',
+    );
+    if (!radio) throw new Error("no GitHub choice");
+    radio.click();
+  }
+  const repoInput = (c: HTMLElement) => {
+    const input = c.querySelector<HTMLInputElement>('input[type="text"]');
+    if (!input) throw new Error("no repo field");
+    return input;
+  };
+
+  it("offers a file and the GitHub list, and starts on the file", async () => {
+    const { container } = setup();
+    await settle();
+    const radios = [
+      ...container.querySelectorAll<HTMLInputElement>('input[type="radio"]'),
+    ];
+    expect(radios.map((r) => r.value)).toEqual(["file", "github"]);
+    expect(radios[0]?.checked).toBe(true);
+    expect(hasButton(container, "Choose a file")).toBe(true);
+    expect(hasButton(container, "Read from GitHub")).toBe(false);
+  });
+
+  it("is off by default: Read from GitHub is disabled until a repo name is saved", async () => {
+    const { container, deps } = setup();
+    await settle();
+    chooseGithub(container);
+    expect(container.textContent).toContain("never writes to the repo");
+    expect(container.textContent).toContain("Off. Save a repo name");
+    expect(button(container, "Read from GitHub").disabled).toBe(true);
+    button(container, "Read from GitHub").click();
+    await settle();
+    expect(deps.previewPlaces).not.toHaveBeenCalled();
+  });
+
+  it("saves the repo name, then reads from GitHub and shows the counts and the labels left out", async () => {
+    const { container, deps } = setup();
+    await settle();
+    chooseGithub(container);
+    repoInput(container).value = " example-owner/example-links ";
+    repoInput(container).dispatchEvent(new Event("input"));
+    button(container, "Save repo").click();
+    await settle();
+    expect(deps.setPlacesRepo).toHaveBeenCalledWith(
+      "example-owner/example-links",
+    );
+    expect(container.textContent).toContain(
+      "Reading from example-owner/example-links.",
+    );
+    expect(repoInput(container).value).toBe("example-owner/example-links");
+    button(container, "Read from GitHub").click();
+    await settle();
+    await settle();
+    expect(deps.previewPlaces).toHaveBeenCalled();
+    expect(deps.startPlaces).not.toHaveBeenCalled();
+    expect(currentStep(container)).toContain("Check");
+    expect(container.textContent).toContain("9 entries found in links.jsonl");
+    expect(container.textContent).toContain("2 labels are left out");
+    expect(hasButton(container, "Import 5 links")).toBe(true);
+  });
+
+  it("imports the GitHub list with summaries, or as link only when the box is ticked", async () => {
+    const { container, deps } = setup({
+      getPlacesRepo: vi.fn(async () => "example-owner/example-links"),
+    });
+    await settle();
+    chooseGithub(container);
+    button(container, "Read from GitHub").click();
+    await settle();
+    await settle();
+    button(container, "Import 5 links").click();
+    await settle();
+    expect(deps.startPlaces).toHaveBeenCalledWith(true);
+    expect(deps.startImport).not.toHaveBeenCalled();
+    expect(currentStep(container)).toContain("Import");
+  });
+
+  it("shows one line with the reason when gh fails, and that nothing was imported", async () => {
+    const { container, deps } = setup({
+      getPlacesRepo: vi.fn(async () => "example-owner/example-links"),
+      previewPlaces: vi.fn(async () => {
+        throw {
+          code: "invalid_input",
+          message:
+            "gh is not signed in to GitHub. Pick a links.jsonl file instead.",
+        };
+      }),
+    });
+    await settle();
+    chooseGithub(container);
+    button(container, "Read from GitHub").click();
+    await settle();
+    await settle();
+    expect(container.textContent).toContain("gh is not signed in to GitHub.");
+    expect(container.textContent).toContain("Nothing was imported.");
+    expect(deps.startPlaces).not.toHaveBeenCalled();
+    // The file source still works: Cancel goes back, and the file picker is one click away.
+    button(container, "Cancel").click();
+    await settle();
+    const radio = container.querySelector<HTMLInputElement>(
+      'input[type="radio"][value="file"]',
+    );
+    radio?.click();
+    expect(hasButton(container, "Choose a file")).toBe(true);
+  });
+
+  it("says why a repo name was not saved and keeps the GitHub source off", async () => {
+    const { container, deps } = setup({
+      setPlacesRepo: vi.fn(async () => {
+        throw {
+          code: "invalid_input",
+          message: "The repo name must look like owner/name.",
+        };
+      }),
+    });
+    await settle();
+    chooseGithub(container);
+    repoInput(container).value = "nonsense";
+    repoInput(container).dispatchEvent(new Event("input"));
+    button(container, "Save repo").click();
+    await settle();
+    expect(container.textContent).toContain("must look like owner/name");
+    expect(button(container, "Read from GitHub").disabled).toBe(true);
+    expect(deps.previewPlaces).not.toHaveBeenCalled();
+  });
+
+  it("a blank repo name turns the GitHub source off again", async () => {
+    const { container, deps } = setup({
+      getPlacesRepo: vi.fn(async () => "example-owner/example-links"),
+      setPlacesRepo: vi.fn(async () => null),
+    });
+    await settle();
+    chooseGithub(container);
+    expect(button(container, "Read from GitHub").disabled).toBe(false);
+    repoInput(container).value = "";
+    repoInput(container).dispatchEvent(new Event("input"));
+    button(container, "Save repo").click();
+    await settle();
+    expect(deps.setPlacesRepo).toHaveBeenCalledWith(null);
+    expect(container.textContent).toContain("Off. Save a repo name");
+    expect(button(container, "Read from GitHub").disabled).toBe(true);
+  });
+
+  it("a links.jsonl file goes through the same file source", async () => {
+    const { container, deps } = setup({
+      pickImportFile: vi.fn(async () => "/mock/folder/links.jsonl"),
+    });
+    await settle();
+    button(container, "Choose a file").click();
+    await settle();
+    await settle();
+    expect(deps.previewImport).toHaveBeenCalledWith("/mock/folder/links.jsonl");
+    expect(deps.previewPlaces).not.toHaveBeenCalled();
+  });
+
+  it("a late load of the saved repo does not replace what the owner typed or saved", async () => {
+    let load: (repo: string | null) => void = () => {};
+    const { container, deps } = setup({
+      getPlacesRepo: vi.fn(
+        () => new Promise<string | null>((resolve) => (load = resolve)),
+      ),
+      setPlacesRepo: vi.fn(async (repo: string | null) => repo),
+    });
+    await settle();
+    chooseGithub(container);
+    repoInput(container).value = "example-owner/typed-first";
+    repoInput(container).dispatchEvent(new Event("input"));
+    // The saved name arrives late, after the owner typed.
+    load("example-owner/old-saved");
+    await settle();
+    expect(repoInput(container).value).toBe("example-owner/typed-first");
+    expect(container.textContent).toContain("Off. Save a repo name");
+    button(container, "Save repo").click();
+    await settle();
+    expect(deps.setPlacesRepo).toHaveBeenCalledWith(
+      "example-owner/typed-first",
+    );
+    expect(container.textContent).toContain(
+      "Reading from example-owner/typed-first.",
+    );
   });
 });

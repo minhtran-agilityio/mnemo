@@ -10,6 +10,7 @@ use crate::ai::bookmark_save::{self, BookmarkStore, SaveContext, SaveError, Save
 use crate::ai::claude::error_kind;
 use crate::ai::fetch::HttpReader;
 use crate::ai::health::{self, AiHealth};
+use crate::ai::limits::PLACES_REPO_SETTING;
 use crate::ai::models::{self, AiModelTable, ModelChoices, ModelError, ModelRow};
 use crate::ai::runner::AiError;
 use crate::ai::test_prompt;
@@ -477,6 +478,11 @@ fn write_setting(storage: &AppStorage, key: &str, value: &str) -> Result<(), App
     if key.starts_with(AI_CONTROL_KEY_PREFIX) {
         return Err(invalid_setting(
             "AI settings are changed in Settings > AI, not with this command.",
+        ));
+    }
+    if key == PLACES_REPO_SETTING {
+        return Err(invalid_setting(
+            "The GitHub repo is changed on the Import page, not with this command.",
         ));
     }
     if value.len() > MAX_VALUE_LEN {
@@ -1980,6 +1986,16 @@ mod tests {
     }
 
     #[test]
+    fn set_setting_refuses_the_places_repo_key_so_only_the_import_page_checks_the_name() {
+        let (state, dir) = app_storage();
+        let err = write_setting(&state, PLACES_REPO_SETTING, "not a repo").unwrap_err();
+        assert_eq!(err.code, "invalid_setting");
+        assert!(err.message.contains("Import page"));
+        assert_eq!(read_setting(&state, PLACES_REPO_SETTING).unwrap(), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn ai_control_view_counts_mnemo_runs_today_and_this_week_with_no_reading() {
         let (state, dir) = app_storage();
         let control = crate::scheduler::ai_control::testing::open_control_at(clock_at(NOW));
@@ -3121,6 +3137,37 @@ pub async fn stop_import(app: tauri::AppHandle, id: String) -> Result<ImportStat
 pub async fn continue_import(app: tauri::AppHandle, id: String) -> Result<ImportStatus, AppError> {
     check_import_id(&id)?;
     with_import(app, move |w| w.resume(&id)).await
+}
+
+/// The repo name saved for the GitHub list, or null while that import is off (the default).
+#[tauri::command]
+pub async fn get_places_repo(app: tauri::AppHandle) -> Result<Option<String>, AppError> {
+    with_import(app, |w| w.places_repo()).await
+}
+
+/// Saves the repo name (`owner/name`) for the GitHub list; null or a blank name turns it off.
+#[tauri::command]
+pub async fn set_places_repo(
+    app: tauri::AppHandle,
+    repo: Option<String>,
+) -> Result<Option<String>, AppError> {
+    with_import(app, move |w| w.set_places_repo(repo.as_deref())).await
+}
+
+/// Reads the bookmark-places list from GitHub through the local `gh` and says what an import would
+/// do. Stores nothing. Read-only: Mnemo never writes to the repo.
+#[tauri::command]
+pub async fn preview_places_import(app: tauri::AppHandle) -> Result<ImportPreview, AppError> {
+    with_import(app, |w| w.preview_places()).await
+}
+
+/// Reads the bookmark-places list from GitHub again and imports it, as `start_import` does.
+#[tauri::command]
+pub async fn start_places_import(
+    app: tauri::AppHandle,
+    with_summaries: bool,
+) -> Result<ImportStatus, AppError> {
+    with_import(app, move |w| w.start_places(with_summaries)).await
 }
 
 #[cfg(test)]

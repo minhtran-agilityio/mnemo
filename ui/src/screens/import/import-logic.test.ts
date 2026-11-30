@@ -4,6 +4,7 @@ import {
   confirmAction,
   countsText,
   doneText,
+  droppedLine,
   foundLine,
   foundText,
   importAction,
@@ -13,6 +14,8 @@ import {
   newer,
   percent,
   previewLines,
+  repoSavedText,
+  SOURCE_CHOICES,
   STEPS,
   stateText,
   stepOf,
@@ -26,6 +29,7 @@ const preview: ImportPreview = {
   repeatsInFile: 3,
   alreadySaved: 0,
   notLinks: 2,
+  tagsDropped: 0,
 };
 
 function status(over: Partial<ImportStatus> = {}): ImportStatus {
@@ -42,6 +46,7 @@ function status(over: Partial<ImportStatus> = {}): ImportStatus {
     repeatsInFile: 3,
     alreadySaved: 0,
     notLinks: 2,
+    tagsDropped: 0,
     done: 12,
     waiting: 36,
     failed: 2,
@@ -214,6 +219,7 @@ describe("Check step", () => {
       repeatsInFile: 0,
       alreadySaved: 0,
       notLinks: 0,
+      tagsDropped: 0,
     };
     expect(foundLine(p)).toBe("1 entry found in links.txt");
     expect(foundLine({ ...p, found: 1200 })).toBe(
@@ -271,5 +277,39 @@ describe("Stop here", () => {
     expect(mayStop(status())).toBe(true);
     expect(mayStop(status({ state: "paused", pausedBy: "closed" }))).toBe(true);
     expect(mayStop(status({ state: "finished" }))).toBe(false);
+  });
+});
+
+describe("Import from the bookmark-places list (ticket 204)", () => {
+  it("says how many labels are left out and every cause, or nothing when none are", () => {
+    expect(droppedLine(0)).toBeNull();
+    const one = droppedLine(1) ?? "";
+    expect(one).toContain("1 label is left out");
+    expect(droppedLine(2)).toContain("2 labels are left out");
+    // The limit is not the only cause: a bad name and a deep category are named too.
+    expect(one).toContain("at most 6 labels");
+    expect(one).toContain("hidden characters");
+    expect(one).toContain("more than 3 levels");
+  });
+
+  it("names the repo being read, or says the GitHub source is off", () => {
+    expect(repoSavedText("example-owner/example-links")).toBe(
+      "Reading from example-owner/example-links.",
+    );
+    expect(repoSavedText(null)).toContain("Off.");
+  });
+
+  it("puts the labels left out on the Done line", () => {
+    const done = status({ state: "finished", tagsDropped: 2 });
+    const line = doneText(done);
+    expect(line).toContain("2 labels left out");
+    // Not blamed on the limit alone: a name that cannot be a label is a cause too.
+    expect(line).toContain("a link keeps at most 6");
+    expect(line).toContain("cannot be a label");
+    expect(doneText(status({ state: "finished" }))).not.toContain("left out");
+  });
+
+  it("offers a file and the GitHub list", () => {
+    expect(SOURCE_CHOICES.map((c) => c.value)).toEqual(["file", "github"]);
   });
 });

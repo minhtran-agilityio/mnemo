@@ -180,11 +180,12 @@ const INSERT_SQL: &str = "INSERT INTO bookmark
      VALUES (?1, ?2, ?2, ?3, NULL, NULL, NULL, 0, ?4, ?5, ?6, ?7)";
 
 // An imported link (#29): link only, pending, no claim; ?3 the link, ?4 the title or NULL, ?5 the
-// site, ?6 the compare key.
+// site, ?6 the compare key, ?7 the real date it was added (#204; the import time when NULL), ?8 the
+// reason from the list's note or NULL (a reason the app did not write is still a guess: 1).
 const INSERT_LINK_ONLY_SQL: &str = "INSERT INTO bookmark
          (id, created_at, updated_at, url, title, summary, reason, reason_is_guess, site,
           summary_status, claim, compare_key)
-     VALUES (?1, ?2, ?2, ?3, ?4, NULL, NULL, 0, ?5, 'pending', NULL, ?6)";
+     VALUES (?1, coalesce(?7, ?2), ?2, ?3, ?4, NULL, ?8, ?8 IS NOT NULL, ?5, 'pending', NULL, ?6)";
 
 // The live bookmarks with compare key ?1 (old duplicates are kept, so there may be several; the
 // caller takes the oldest). No ORDER BY: with one, SQLite walks idx_bookmark_list instead of
@@ -237,6 +238,14 @@ const SET_TITLE_SQL: &str = "UPDATE bookmark SET title = ?4, updated_at = ?2
 const SET_SUMMARY_SQL: &str = "UPDATE bookmark
      SET summary = ?4, reason = ?5, reason_is_guess = 1, summary_status = 'done', claim = NULL,
          updated_at = ?2
+     WHERE id = ?1 AND deleted_at IS NULL AND claim = ?3";
+
+// The same for an imported link (#204): a reason the bookmark already has stays as it is (with its
+// own guess mark); the AI's reason is used only when there is none.
+const SET_SUMMARY_KEEPING_SQL: &str = "UPDATE bookmark
+     SET summary = ?4, reason = coalesce(reason, ?5),
+         reason_is_guess = CASE WHEN reason IS NULL THEN 1 ELSE reason_is_guess END,
+         summary_status = 'done', claim = NULL, updated_at = ?2
      WHERE id = ?1 AND deleted_at IS NULL AND claim = ?3";
 
 // Rows a closed app left in reading go back to pending ("no summary yet"), deleted rows too, so
@@ -319,12 +328,16 @@ pub(super) fn live_key_exists(conn: &Connection, key: &str) -> Result<bool, Stor
 /// Stores a link checked by `checked_link` as link only (`pending`, no claim, no summary), with
 /// `title` when it is 1 to 500 characters after trimming (else none), inside the caller's open
 /// transaction. The caller has already checked that it is not saved. Gives the new id.
-pub(super) fn insert_link_only_on(
+/// A bookmark-places import (#204) knows more: `created_at` is the real date the link was added
+/// (the import time when `None`) and `reason` the note, stored as a guess.
+pub(super) fn insert_link_on(
     tx: &Transaction<'_>,
     now: &str,
     parsed: &url::Url,
     key: Option<&str>,
     title: Option<&str>,
+    created_at: Option<&str>,
+    reason: Option<&str>,
 ) -> Result<String, StorageError> {
     let title = title
         .map(str::trim)
@@ -332,7 +345,16 @@ pub(super) fn insert_link_only_on(
     let base = RecordBase::new_at(now);
     tx.execute(
         INSERT_LINK_ONLY_SQL,
-        params![base.id, now, parsed.as_str(), title, site_of(parsed), key],
+        params![
+            base.id,
+            now,
+            parsed.as_str(),
+            title,
+            site_of(parsed),
+            key,
+            created_at,
+            reason
+        ],
     )?;
     Ok(base.id)
 }
@@ -446,7 +468,11 @@ pub fn check_summary(s: &BookmarkSummary) -> Result<(), StorageError> {
 /// The id of the live label named `name` (ignoring case): the top label, else one the owner
 /// moved under a parent; a new top label when there is none. `None`
 /// when a new label would pass the label limit: that tag is left out, the rest is saved.
-fn top_label(tx: &Transaction<'_>, now: &str, name: &str) -> Result<Option<String>, StorageError> {
+pub(super) fn top_label(
+    tx: &Transaction<'_>,
+    now: &str,
+    name: &str,
+) -> Result<Option<String>, StorageError> {
     if let Some(id) = tx
         .query_row(FIND_TAG_LABEL_SQL, [name], |r| r.get(0))
         .optional()?
@@ -759,10 +785,43 @@ impl Storage {
         summary: &BookmarkSummary,
         pick: Option<&FolderPick>,
     ) -> Result<Held, StorageError> {
+        self.write_summary_at(now, id, claim, summary, pick, false)
+    }
+
+    /// The summary of an imported link (#204, owner decision on #29). It adds the summary and
+    /// the tags of the AI, and takes nothing away: the labels the bookmark has (the tags and the
+    /// category label of the import) stay, and the AI adds its tags only up to `MAX_TAGS` labels
+    /// in all; a reason the bookmark has stays (the AI's reason is used only when there is
+    /// none). Otherwise as `set_bookmark_summary_filed`.
+    pub fn set_imported_bookmark_summary(
+        &mut self,
+        id: &str,
+        claim: &ClaimToken,
+        summary: &BookmarkSummary,
+        pick: Option<&FolderPick>,
+    ) -> Result<Held, StorageError> {
+        self.write_summary_at(&now_iso(), id, claim, summary, pick, true)
+    }
+
+    /// With `keeping`, nothing the bookmark already has is replaced (see
+    /// `set_imported_bookmark_summary`); without, the tags are replaced by the AI's.
+    pub(crate) fn write_summary_at(
+        &mut self,
+        now: &str,
+        id: &str,
+        claim: &ClaimToken,
+        summary: &BookmarkSummary,
+        pick: Option<&FolderPick>,
+        keeping: bool,
+    ) -> Result<Held, StorageError> {
         let tags = checked_tags(summary)?;
         let tx = self.immediate()?;
         let n = tx.execute(
-            SET_SUMMARY_SQL,
+            if keeping {
+                SET_SUMMARY_KEEPING_SQL
+            } else {
+                SET_SUMMARY_SQL
+            },
             params![
                 id,
                 now,
@@ -778,19 +837,51 @@ impl Storage {
         if let Some(pick) = pick {
             folders::apply_pick(&tx, id, pick)?;
         }
-        let mut keep = HashSet::new();
-        for name in &tags {
-            if let Some(label_id) = top_label(&tx, now, name)? {
-                let link_id = RecordBase::new_at(now).id;
-                tx.execute(UPSERT_TAG_SQL, params![link_id, id, label_id, now])?;
-                keep.insert(label_id);
-            }
-        }
         let old: Vec<String> = {
             let mut st = tx.prepare(LIVE_TAG_LINKS_SQL)?;
             let rows = st.query_map([id], |r| r.get(0))?;
             rows.collect::<Result<_, _>>()?
         };
+        // The labels kept: all the old ones when keeping (the AI's tags then fill what is left
+        // of the limit), none of them otherwise (every old one not named again is removed).
+        let mut keep: HashSet<String> = if keeping {
+            old.iter().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        let mut room = if keeping {
+            MAX_TAGS.saturating_sub(keep.len())
+        } else {
+            usize::MAX
+        };
+        // The names of the labels kept: an AI tag with the same name (ignoring case) is that
+        // label, even when a second label of the name exists elsewhere (a category label is a
+        // child of its parent, and a top label of the same name must not be added next to it).
+        let kept_names: HashSet<String> = if keeping {
+            let mut st = tx.prepare(TAGS_OF_BOOKMARK_SQL)?;
+            let rows = st.query_map([id], |r| r.get::<_, String>(1))?;
+            rows.map(|n| n.map(|n| n.to_lowercase()))
+                .collect::<Result<_, _>>()?
+        } else {
+            HashSet::new()
+        };
+        for name in &tags {
+            if room == 0 {
+                break;
+            }
+            if kept_names.contains(&name.to_lowercase()) {
+                continue;
+            }
+            if let Some(label_id) = top_label(&tx, now, name)? {
+                if keeping && keep.contains(&label_id) {
+                    continue;
+                }
+                let link_id = RecordBase::new_at(now).id;
+                tx.execute(UPSERT_TAG_SQL, params![link_id, id, label_id, now])?;
+                keep.insert(label_id);
+                room = room.saturating_sub(1);
+            }
+        }
         for label_id in old.iter().filter(|l| !keep.contains(*l)) {
             tx.execute(HIDE_TAG_SQL, params![id, label_id, now])?;
         }

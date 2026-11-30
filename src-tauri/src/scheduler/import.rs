@@ -34,12 +34,14 @@ use crate::ai::bookmark_save::{self, BookmarkStore, SaveContext, SaveError, Save
 use crate::ai::cancel::CancelToken;
 use crate::ai::fetch::PageReader;
 use crate::ai::limits;
+use crate::storage::bookmark_places::parse_places;
 use crate::storage::bookmarks::{Held, SavedBookmark, SummaryStatus};
 use crate::storage::imports::{
     read_import_file, ImportFile, ImportItem, ImportLimits, ImportPreview, ImportState, ImportView,
     ItemState,
 };
 use crate::storage::{Storage, StorageError};
+use crate::system::bookmark_places::{checked_repo, GhProblem, PlacesSource};
 
 /// An import as the screen shows it: the stored import and, while it runs with links waiting
 /// and the AI gate holds background work, why it waits.
@@ -82,6 +84,14 @@ pub const IMPORT_LIMITS: ImportLimits = ImportLimits {
     max_title_chars: limits::IMPORT_MAX_TITLE_CHARS,
 };
 
+/// The name the GitHub list is shown under: the file it is read from.
+const PLACES_FILE_NAME: &str = "links.jsonl";
+
+/// A problem with `gh` as the one line the screen shows. The text is safe to show.
+fn places_problem(p: GhProblem) -> SaveError {
+    SaveError::Invalid(p.message().to_string())
+}
+
 /// How long a worker waits after `faults` faults in a row: `IMPORT_RETRY_FIRST`, doubled after
 /// each further fault, at most `IMPORT_RETRY_MOST`.
 fn retry_delay(faults: u32) -> Duration {
@@ -103,6 +113,9 @@ pub struct ImportDeps {
     pub queue: RunQueue,
     pub notify: ImportNotifier,
     pub bookmark_changed: BookmarkNotifier,
+    /// Where the text of the bookmark-places `links.jsonl` comes from when the owner reads it from
+    /// GitHub (#204): the local `gh` in the app, a fake in tests.
+    pub places: Arc<dyn PlacesSource>,
 }
 
 #[derive(Default)]
@@ -154,6 +167,9 @@ struct Inner {
     /// Held while an import change is written, read back and sent, so the events go out in the
     /// order of the changes (two workers never send an older count after a newer one).
     report: Mutex<()>,
+    /// The GitHub list as the owner checked it (`preview_places`): Import stores exactly this, so
+    /// a push to the repo between Check and Import changes nothing the owner did not see.
+    checked_places: Mutex<Option<ImportFile>>,
 }
 
 /// The import worker. Clones share one.
@@ -199,6 +215,7 @@ impl ImportWorker {
             deps,
             workers: Mutex::new(Workers::default()),
             report: Mutex::new(()),
+            checked_places: Mutex::new(None),
         });
         let weak: Weak<Inner> = Arc::downgrade(&inner);
         control.subscribe(Arc::new(move || {
@@ -296,6 +313,80 @@ impl ImportWorker {
     pub fn preview_file(&self, path: &Path) -> Result<ImportPreview, SaveError> {
         let file = read_import_file(path, IMPORT_LIMITS)?;
         self.preview(&file)
+    }
+
+    /// The repo name the owner saved for the GitHub list, or `None` while it is off (the default).
+    pub fn places_repo(&self) -> Result<Option<String>, SaveError> {
+        let value = on_storage(self.store(), |s| s.get_setting(limits::PLACES_REPO_SETTING))?;
+        Ok(value.filter(|v| !v.trim().is_empty()))
+    }
+
+    /// Saves the repo name (`owner/name`) for the GitHub list, or turns the list off with `None`
+    /// or a blank name. A name that is not `owner/name` is refused and nothing changes. Gives the
+    /// name now saved.
+    pub fn set_places_repo(&self, repo: Option<&str>) -> Result<Option<String>, SaveError> {
+        // Another repo means another list: what was checked no longer applies.
+        *self.checked_places() = None;
+        match repo.map(str::trim).filter(|r| !r.is_empty()) {
+            None => {
+                on_storage(self.store(), |s| {
+                    s.delete_settings(&[limits::PLACES_REPO_SETTING])
+                })?;
+                Ok(None)
+            }
+            Some(name) => {
+                let name = checked_repo(name).map_err(places_problem)?;
+                on_storage(self.store(), |s| {
+                    s.set_setting(limits::PLACES_REPO_SETTING, &name)
+                })?;
+                Ok(Some(name))
+            }
+        }
+    }
+
+    /// Reads `links.jsonl` of the saved repo through `gh` and checks it. Stops before anything
+    /// is stored: with no repo saved, or when `gh` fails, the one line says why.
+    fn read_places(&self) -> Result<ImportFile, SaveError> {
+        let repo = self.places_repo()?.ok_or_else(|| {
+            SaveError::Invalid(
+                "Save the GitHub repo name first, for example example-owner/example-links."
+                    .to_string(),
+            )
+        })?;
+        let text = self.0.deps.places.read(&repo).map_err(places_problem)?;
+        Ok(parse_places(
+            PLACES_FILE_NAME.to_string(),
+            &text,
+            IMPORT_LIMITS,
+        )?)
+    }
+
+    fn checked_places(&self) -> MutexGuard<'_, Option<ImportFile>> {
+        self.0
+            .checked_places
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What importing the GitHub list would do. Writes nothing. The list read is kept for
+    /// `start_places`.
+    pub fn preview_places(&self) -> Result<ImportPreview, SaveError> {
+        *self.checked_places() = None;
+        let file = self.read_places()?;
+        let preview = self.preview(&file)?;
+        *self.checked_places() = Some(file);
+        Ok(preview)
+    }
+
+    /// Imports the GitHub list the owner checked (`start`): the very list `preview_places` read,
+    /// not a second read. Without a check, it reads the list first. The checked list is used once.
+    pub fn start_places(&self, with_summaries: bool) -> Result<ImportStatus, SaveError> {
+        let checked = self.checked_places().take();
+        let file = match checked {
+            Some(file) => file,
+            None => self.read_places()?,
+        };
+        self.start(&file, with_summaries)
     }
 
     /// Reads the file at `path` again and imports it (`start`).
@@ -753,6 +844,7 @@ mod tests {
     use crate::storage::imports::PausedBy;
     use crate::storage::runs::RunEnd;
     use crate::storage::testing::TempDir;
+    use crate::system::bookmark_places::GhProblem;
 
     const GOOD: &str = r#"{"summary":"The page explains one thing.","tags":["example"],"reason":"It may help later."}"#;
     const PAGE: &str = "This page explains one thing in enough words for the reader to accept it as a real page of text, with a second sentence so that it is long enough.";
@@ -852,7 +944,21 @@ mod tests {
         }
     }
 
+    /// The gh reader of the tests: gives the text it holds, or the problem it is set to, and counts
+    /// its calls and the repo names it was asked for.
+    struct FakePlaces {
+        answer: Mutex<Result<String, GhProblem>>,
+        asked: Mutex<Vec<String>>,
+    }
+    impl PlacesSource for FakePlaces {
+        fn read(&self, repo: &str) -> Result<String, GhProblem> {
+            self.asked.lock().unwrap().push(repo.to_string());
+            self.answer.lock().unwrap().clone()
+        }
+    }
+
     struct World {
+        places: Arc<FakePlaces>,
         worker: ImportWorker,
         store: Arc<Mutex<Storage>>,
         fake: Arc<FakeRunner>,
@@ -937,7 +1043,12 @@ mod tests {
         let queue = RunQueue::new(gauge.clone(), log.clone(), notify, control.clone());
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
+        let places = Arc::new(FakePlaces {
+            answer: Mutex::new(Err(GhProblem::Missing)),
+            asked: Mutex::new(Vec::new()),
+        });
         let worker = ImportWorker::new(ImportDeps {
+            places: places.clone(),
             store: flaky.clone(),
             reader: pages.clone(),
             queue: queue.clone(),
@@ -947,6 +1058,7 @@ mod tests {
             bookmark_changed: Arc::new(|_: &SavedBookmark| {}),
         });
         World {
+            places,
             worker,
             store,
             fake,
@@ -2102,5 +2214,299 @@ mod tests {
             .statuses("example.org")
             .iter()
             .all(|st| *st == SummaryStatus::Pending));
+    }
+
+    /// The bookmark-places list as a source (#204): the `gh` reader behind its trait, the repo
+    /// setting, a local file, and the same queue for the summaries.
+    mod bookmark_places {
+        use super::*;
+
+        const REPO: &str = "example-owner/example-links";
+
+        fn fixture_text() -> String {
+            std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../tests/acceptance/fixtures/lib-03b-links.jsonl"),
+            )
+            .unwrap()
+        }
+
+        /// A world whose repo is saved and whose gh answers with the fixture.
+        fn with_repo() -> World {
+            let w = world(FakeResult::Valid(GOOD.into()));
+            w.worker.set_places_repo(Some(REPO)).unwrap();
+            *w.places.answer.lock().unwrap() = Ok(fixture_text());
+            w
+        }
+
+        fn nothing_changed(w: &World) {
+            assert_eq!(w.worker.status().unwrap(), None, "no import was stored");
+            assert_eq!(w.store.lock().unwrap().bookmark_rows_for_test(), 0);
+            assert_eq!(w.fake.starts(), 0);
+        }
+
+        #[test]
+        fn the_repo_import_is_off_by_default_until_the_repo_setting_is_saved() {
+            let w = world(FakeResult::Valid(GOOD.into()));
+            assert_eq!(w.worker.places_repo().unwrap(), None);
+            // Off: asking for the list stops at once, with a line that names the setting, and gh
+            // is not started.
+            for e in [
+                w.worker.preview_places().unwrap_err(),
+                w.worker.start_places(false).unwrap_err(),
+            ] {
+                let SaveError::Invalid(line) = e else {
+                    panic!("{e:?}")
+                };
+                assert!(
+                    line.contains("repo name first") && !line.contains('\n'),
+                    "{line}"
+                );
+            }
+            assert!(w.places.asked.lock().unwrap().is_empty());
+            nothing_changed(&w);
+        }
+
+        #[test]
+        fn the_repo_setting_is_saved_trimmed_refused_when_bad_and_cleared_to_turn_it_off() {
+            let w = world(FakeResult::Valid(GOOD.into()));
+            assert_eq!(
+                w.worker
+                    .set_places_repo(Some(" example-owner/example-links "))
+                    .unwrap()
+                    .as_deref(),
+                Some(REPO)
+            );
+            assert_eq!(w.worker.places_repo().unwrap().as_deref(), Some(REPO));
+            // A bad name is refused and the saved one stays.
+            for bad in ["owner", "a/b/c", "../x", "a/b c"] {
+                assert!(
+                    matches!(
+                        w.worker.set_places_repo(Some(bad)),
+                        Err(SaveError::Invalid(_))
+                    ),
+                    "{bad}"
+                );
+            }
+            assert_eq!(w.worker.places_repo().unwrap().as_deref(), Some(REPO));
+            // A blank name, or none, turns the import off again.
+            assert_eq!(w.worker.set_places_repo(Some("  ")).unwrap(), None);
+            assert_eq!(w.worker.places_repo().unwrap(), None);
+            w.worker.set_places_repo(Some(REPO)).unwrap();
+            assert_eq!(w.worker.set_places_repo(None).unwrap(), None);
+            assert_eq!(w.worker.places_repo().unwrap(), None);
+        }
+
+        #[test]
+        fn gh_missing_stops_before_any_change_and_shows_one_line_with_the_reason() {
+            let w = with_repo();
+            *w.places.answer.lock().unwrap() = Err(GhProblem::Missing);
+            for e in [
+                w.worker.preview_places().unwrap_err(),
+                w.worker.start_places(true).unwrap_err(),
+            ] {
+                let SaveError::Invalid(line) = e else {
+                    panic!("{e:?}")
+                };
+                assert!(
+                    line.contains("not installed") && !line.contains('\n'),
+                    "{line}"
+                );
+            }
+            nothing_changed(&w);
+        }
+
+        #[test]
+        fn gh_signed_out_stops_before_any_change_and_shows_one_line_with_the_reason() {
+            let w = with_repo();
+            *w.places.answer.lock().unwrap() = Err(GhProblem::SignedOut);
+            let SaveError::Invalid(line) = w.worker.start_places(true).unwrap_err() else {
+                panic!()
+            };
+            assert!(
+                line.contains("not signed in") && !line.contains('\n'),
+                "{line}"
+            );
+            let SaveError::Invalid(line) = w.worker.preview_places().unwrap_err() else {
+                panic!()
+            };
+            assert!(line.contains("not signed in"));
+            nothing_changed(&w);
+        }
+
+        #[test]
+        fn gh_no_access_to_the_repo_stops_before_any_change_and_shows_one_line_with_the_reason() {
+            let w = with_repo();
+            for problem in [GhProblem::NoAccess, GhProblem::TimedOut, GhProblem::Failed] {
+                *w.places.answer.lock().unwrap() = Err(problem);
+                let SaveError::Invalid(line) = w.worker.start_places(true).unwrap_err() else {
+                    panic!()
+                };
+                assert_eq!(line, problem.message());
+                assert!(!line.contains('\n'));
+            }
+            nothing_changed(&w);
+        }
+
+        #[test]
+        fn a_local_jsonl_file_still_imports_while_gh_is_missing() {
+            let w = world(FakeResult::Valid(GOOD.into()));
+            // No repo saved and gh missing: the file import is not affected.
+            assert_eq!(*w.places.answer.lock().unwrap(), Err(GhProblem::Missing));
+            let path = w.dir.path().join("links.jsonl");
+            std::fs::write(&path, fixture_text()).unwrap();
+            let preview = w.worker.preview_file(&path).unwrap();
+            assert_eq!(
+                (preview.found, preview.to_add, preview.not_links),
+                (9, 5, 4)
+            );
+            assert_eq!(preview.file_name, "links.jsonl");
+            let s = w.worker.start_file(&path, false).unwrap();
+            assert_eq!((s.import.added, s.import.not_links), (5, 4));
+            assert!(
+                w.places.asked.lock().unwrap().is_empty(),
+                "gh was not started"
+            );
+            assert_eq!(w.store.lock().unwrap().bookmark_rows_for_test(), 5);
+        }
+
+        #[test]
+        fn the_repo_import_reads_through_gh_with_the_saved_repo_and_imports_the_fixture() {
+            let w = with_repo();
+            let preview = w.worker.preview_places().unwrap();
+            assert_eq!(
+                (
+                    preview.file_name.as_str(),
+                    preview.found,
+                    preview.to_add,
+                    preview.tags_dropped
+                ),
+                ("links.jsonl", 9, 5, 2)
+            );
+            // The preview wrote nothing.
+            assert_eq!(w.worker.status().unwrap(), None);
+            let s = w.worker.start_places(false).unwrap();
+            assert_eq!(
+                (s.import.added, s.import.not_links, s.import.tags_dropped),
+                (5, 4, 2)
+            );
+            assert_eq!(s.import.file_name, "links.jsonl");
+            // gh ran once, at Check: Import stores that list.
+            assert_eq!(*w.places.asked.lock().unwrap(), vec![REPO.to_string()]);
+        }
+
+        #[test]
+        fn the_places_import_stores_exactly_the_list_that_was_checked_not_a_second_read() {
+            let w = with_repo();
+            let preview = w.worker.preview_places().unwrap();
+            assert_eq!(preview.to_add, 5);
+            // The repo changes after Check: a different list is now what gh would give.
+            *w.places.answer.lock().unwrap() = Ok(
+                r#"{"id":"n","url":"https://example.org/new-since-check","title":"New"}"#.into(),
+            );
+            let s = w.worker.start_places(false).unwrap();
+            assert_eq!((s.import.added, s.import.found), (5, 9));
+            assert_eq!(
+                w.places.asked.lock().unwrap().len(),
+                1,
+                "gh ran once, at Check"
+            );
+            let store = w.store.lock().unwrap();
+            let urls: Vec<String> = store
+                .list_bookmark_cards(&crate::storage::PageRequest {
+                    after: None,
+                    limit: 100,
+                })
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|b| b.url)
+                .collect();
+            assert!(
+                urls.iter().all(|u| !u.contains("new-since-check")),
+                "{urls:?}"
+            );
+        }
+
+        #[test]
+        fn the_checked_places_list_is_used_once_and_a_new_repo_or_a_failed_check_clears_it() {
+            let w = with_repo();
+            w.worker.preview_places().unwrap();
+            w.worker.start_places(false).unwrap();
+            // Used once: the next import without a check reads again.
+            *w.places.answer.lock().unwrap() = Ok(r#"{"url":"https://example.org/second"}"#.into());
+            let s = w.worker.start_places(false).unwrap();
+            assert_eq!(s.import.added, 1);
+            assert_eq!(w.places.asked.lock().unwrap().len(), 2);
+            // A check that fails leaves nothing to import from the one before.
+            w.worker.preview_places().unwrap();
+            *w.places.answer.lock().unwrap() = Err(GhProblem::SignedOut);
+            assert!(w.worker.preview_places().is_err());
+            *w.places.answer.lock().unwrap() = Ok(r#"{"url":"https://example.org/third"}"#.into());
+            assert_eq!(w.worker.start_places(false).unwrap().import.added, 1);
+            // A new repo name drops the checked list too.
+            w.worker.preview_places().unwrap();
+            w.worker
+                .set_places_repo(Some("example-owner/other-list"))
+                .unwrap();
+            *w.places.answer.lock().unwrap() = Ok(r#"{"url":"https://example.org/fourth"}"#.into());
+            w.worker.start_places(false).unwrap();
+            assert_eq!(
+                w.places.asked.lock().unwrap().last().map(String::as_str),
+                Some("example-owner/other-list")
+            );
+        }
+
+        #[test]
+        fn the_same_places_import_twice_adds_nothing_the_second_time() {
+            let w = with_repo();
+            let first = w.worker.start_places(false).unwrap();
+            assert_eq!(first.import.added, 5);
+            let second = w.worker.start_places(false).unwrap();
+            assert_eq!((second.import.added, second.import.already_saved), (0, 5));
+            assert_eq!(w.store.lock().unwrap().bookmark_rows_for_test(), 5);
+        }
+
+        #[test]
+        fn the_places_import_summaries_keep_the_imported_tags_category_and_reason() {
+            let w = with_repo();
+            let s = w.worker.start_places(true).unwrap();
+            assert_eq!(s.import.added, 5);
+            let end = w.until("the end", |s| s.import.state == ImportState::Finished);
+            assert_eq!(World::counts(&end), (5, 0, 0));
+            w.settled();
+            let store = w.store.lock().unwrap();
+            let cards = store
+                .list_bookmark_cards(&crate::storage::PageRequest {
+                    after: None,
+                    limit: 100,
+                })
+                .unwrap()
+                .items;
+            let card = |part: &str| cards.iter().find(|b| b.url.contains(part)).unwrap();
+            // The AI answered with the tag "example"; the imported labels stay next to it.
+            let skills = card("agent-skills");
+            assert_eq!(
+                skills.tags,
+                vec!["agents", "example", "prompting", "Skills"]
+            );
+            assert_eq!(
+                skills.reason.as_deref(),
+                Some("Clear walk-through of how skills load")
+            );
+            assert_eq!(
+                skills.summary.as_deref(),
+                Some("The page explains one thing.")
+            );
+            // The title of the list stays, and the real date.
+            assert_eq!(
+                skills.title.as_deref(),
+                Some("A short guide to agent skills")
+            );
+            assert_eq!(skills.base.created_at, "2025-03-14T09:30:00Z");
+            // Six labels already: the AI adds none.
+            assert_eq!(card("error-handling").tags.len(), 6);
+            assert!(!card("error-handling").tags.contains(&"example".to_string()));
+        }
     }
 }

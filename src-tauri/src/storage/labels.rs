@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use rusqlite::{params, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use super::bookmark_places::is_hidden_char;
 use super::error::StorageError;
 use super::items::{Item, Note, NoteInput};
 use super::record::{now_iso, RecordBase, MAX_PAGE};
@@ -244,6 +245,11 @@ pub(super) fn clean_name(name: &str) -> Result<String, StorageError> {
     if name.contains(['\n', '\r']) {
         return Err(StorageError::Invalid(
             "The label name must be one line.".to_string(),
+        ));
+    }
+    if name.chars().any(is_hidden_char) {
+        return Err(StorageError::Invalid(
+            "The label name cannot hold control or invisible characters.".to_string(),
         ));
     }
     if name.chars().count() > MAX_LABEL_CHARS {

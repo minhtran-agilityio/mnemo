@@ -1,0 +1,9 @@
+{"id":"bp-001","url":"https://example.org/guides/agent-skills","title":"A short guide to agent skills","category":"AI/Skills","tags":["agents","prompting"],"note":"Clear walk-through of how skills load","source":"made-up","added":"2025-03-14T09:30:00Z","status":"unread"}
+{"id":"bp-002","url":"https://example.com/tools/terminal-tricks","title":"Terminal tricks","category":"Tools","tags":["shell"],"note":"content unknown","source":"made-up","added":"2025-04-02T18:05:00Z","status":"read"}
+{"id":"bp-003","url":"https://example.net/rust/error-handling","title":"Error handling in Rust","category":"Dev/Rust","tags":["errors","result","traits","testing","clippy","cargo","async"],"note":"Covers thiserror and anyhow","source":"made-up","added":"2025-05-20T07:00:00Z","status":"unread"}
+{"id":"bp-004","url":"https://example.org/agents/evals","title":"Evaluating agents","category":"AI/Agents","tags":["evals"],"note":"","source":"made-up","added":"2025-06-11T12:45:00Z","status":"archived"}
+{"id":"bp-005","url":"http://example.test/plain-page","title":"A plain page","tags":[],"source":"made-up","added":"2025-07-01T00:00:00Z","status":"unread"}
+{"id":"bp-006","url":"https://example.org/broken", "title": "Broken line"
+{"id":"bp-007","title":"No url here","category":"AI/Skills","tags":["x"],"note":"missing url","source":"made-up","added":"2025-08-01T00:00:00Z","status":"unread"}
+{"id":"bp-008","url":"ftp://example.org/files/archive.zip","title":"An ftp link","category":"Tools","tags":[],"note":"not a web link","source":"made-up","added":"2025-08-02T00:00:00Z","status":"unread"}
+{"id":"bp-009","url":"mailto:someone@example.org","title":"A mail link","tags":[],"source":"made-up","added":"2025-08-03T00:00:00Z","status":"unread"}

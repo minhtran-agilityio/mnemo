@@ -185,6 +185,7 @@ pub fn run() {
                 scheduler::import::ImportDeps {
                     store: Arc::new(commands::AppBookmarkStore(app.handle().clone())),
                     reader: Arc::new(crate::ai::fetch::HttpReader::default()),
+                    places: Arc::new(crate::system::bookmark_places::GhCli::new()),
                     queue,
                     notify: Arc::new(move |status| {
                         if let Err(e) = import_handle.emit(commands::IMPORT_EVENT, status) {
@@ -304,6 +305,10 @@ pub fn run() {
             commands::pause_import,
             commands::stop_import,
             commands::continue_import,
+            commands::get_places_repo,
+            commands::set_places_repo,
+            commands::preview_places_import,
+            commands::start_places_import,
             commands::add_note,
             commands::get_note,
             commands::list_notes,

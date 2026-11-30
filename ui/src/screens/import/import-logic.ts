@@ -15,7 +15,52 @@ export const PAGE_CONTEXT =
 
 /** What the first step asks for. */
 export const PICK_TEXT =
-  "Pick your browser's bookmarks file. In Chrome: Bookmarks › Bookmark manager › Export. In Firefox: Library › Import and backup › Export. You get one .html file. A text file with one link per line works too.";
+  "Pick your browser's bookmarks file. In Chrome: Bookmarks › Bookmark manager › Export. In Firefox: Library › Import and backup › Export. You get one .html file. A text file with one link per line works too, and so does a links.jsonl file from your bookmark-places list.";
+
+/** The two places a list can come from (ticket 204). */
+export type Source = "file" | "github";
+
+/** The source choice on the first step. */
+export const SOURCE_LEGEND = "Where from";
+export const SOURCE_CHOICES = [
+  {
+    value: "file",
+    label: "A file",
+    hint: "A browser bookmarks export, a text file of links, or a links.jsonl file.",
+  },
+  {
+    value: "github",
+    label: "GitHub list",
+    hint: "Read links.jsonl from your bookmark-places repo with the gh command. Read-only.",
+  },
+] as const;
+
+/** What the GitHub source says about itself, so the owner knows what it does and does not do. */
+export const GITHUB_TEXT =
+  "Mnemo runs the gh command on this computer to read links.jsonl in your repo. It never writes to the repo and never reads or stores a GitHub token. gh must be installed and signed in.";
+
+/** The repo field of the GitHub source. */
+export const REPO_LABEL = "GitHub repo";
+export const REPO_HINT =
+  "owner/name, for example example-owner/example-links. Leave it empty and save to turn this off.";
+
+/** What a saved repo name says. */
+export function repoSavedText(repo: string | null): string {
+  return repo
+    ? `Reading from ${repo}.`
+    : "Off. Save a repo name to read the list from GitHub.";
+}
+
+/** Why labels are left out of an import: every cause, since the count holds them all. */
+const DROPPED_WHY =
+  "a link keeps at most 6 labels and its category counts as one; a label name that is empty, too long or has hidden characters, a category more than 3 levels deep, and a label of the wrong kind are left out too";
+
+/** The Check step's note on labels left out, or null when none were. */
+export function droppedLine(tagsDropped: number): string | null {
+  if (tagsDropped <= 0) return null;
+  const n = tagsDropped.toLocaleString("en-US");
+  return `${n} ${tagsDropped === 1 ? "label is" : "labels are"} left out: ${DROPPED_WHY}.`;
+}
 
 /** The four steps, in order. */
 export const STEPS = ["Pick a file", "Check", "Import", "Done"] as const;
@@ -141,6 +186,10 @@ export function doneText(s: ImportStatus): string {
     `${n(skipped)} skipped, already saved or repeats`,
   ];
   if (s.notLinks > 0) parts.push(`${n(s.notLinks)} not links`);
+  if (s.tagsDropped > 0)
+    parts.push(
+      `${n(s.tagsDropped)} ${s.tagsDropped === 1 ? "label" : "labels"} left out (a link keeps at most 6; a name that cannot be a label is left out too)`,
+    );
   if (s.removed > 0) parts.push(`${n(s.removed)} deleted during the import`);
   return `${s.state === "stopped" ? "Import stopped" : "Import finished"}: ${parts.join(", ")}.`;
 }
