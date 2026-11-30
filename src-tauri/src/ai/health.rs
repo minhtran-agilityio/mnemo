@@ -276,8 +276,9 @@ impl SystemClaude {
     }
 }
 
-/// The usual places Claude Code installs to. **Unverified** for each on macOS.
-fn install_dirs(home: Option<OsString>) -> Vec<PathBuf> {
+/// The usual places Claude Code installs to; the `gh` reader (#204) looks in the same folders, since
+/// a Dock or launcher start has a short PATH. **Unverified** for each on macOS.
+pub(crate) fn install_dirs(home: Option<OsString>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = home {
         let home = PathBuf::from(home);
@@ -291,7 +292,7 @@ fn install_dirs(home: Option<OsString>) -> Vec<PathBuf> {
     dirs
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
