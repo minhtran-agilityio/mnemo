@@ -36,6 +36,7 @@ import {
   doneText,
   droppedLine,
   ended,
+  fetchLine,
   foundLine,
   GITHUB_TEXT,
   newer,
@@ -312,8 +313,18 @@ export function renderImport(
       disabled: v.busy,
       onChange: (on) => {
         withSummaries = !on;
+        showFetch();
       },
     });
+    // How many pages will be fetched and summarized (issue 230 item 10); it follows the box above.
+    const fetchNote = buildText(doc, { content: "", tone: "muted" });
+    fetchNote.dataset.fetchLine = "";
+    const showFetch = () => {
+      const text = v.preview ? fetchLine(v.preview.toAdd, withSummaries) : null;
+      fetchNote.textContent = text ?? "";
+      fetchNote.hidden = text === null;
+    };
+    showFetch();
     const cancel = () => setView({ kind: "pick", error: null, busy: false });
     // Another source or file: back to the first step for the GitHub list, the file picker again
     // for a file.
@@ -342,6 +353,7 @@ export function renderImport(
     const dropped = droppedLine(p.tagsDropped);
     if (dropped)
       box.append(buildText(doc, { content: dropped, tone: "muted" }));
+    box.append(fetchNote);
     box.append(
       createImportSummary(doc, {
         fileName: p.fileName,

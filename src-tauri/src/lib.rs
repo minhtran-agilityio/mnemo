@@ -262,6 +262,7 @@ pub fn run() {
                 system::window::on_window_event(window, event);
             }
         })
+        .manage(commands::PickedImport::default())
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::get_setting,
@@ -299,6 +300,7 @@ pub fn run() {
             commands::delete_saved_bookmark,
             commands::undo_last,
             commands::open_link,
+            commands::pick_import_file,
             commands::preview_import,
             commands::start_import,
             commands::get_import,

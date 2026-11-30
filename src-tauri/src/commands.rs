@@ -2992,7 +2992,18 @@ pub async fn delete_saved_bookmark(app: tauri::AppHandle, id: String) -> Result<
 /// Gives the bookmark as it is now.
 #[tauri::command]
 pub async fn undo_last(app: tauri::AppHandle) -> Result<SavedBookmark, AppError> {
-    off_main_thread(app, undo_step).await
+    let bookmark = off_main_thread(app.clone(), undo_step).await?;
+    // A bookmark an import had ended as removed waits for its summary again (#230): wake the
+    // import. Best effort: the undo itself worked.
+    if let Err(e) = with_import(app, |w| {
+        w.kick();
+        Ok(())
+    })
+    .await
+    {
+        log::warn!("the import could not be woken after an undo: {}", e.code);
+    }
+    Ok(bookmark)
 }
 
 /// Opens the stored link of a saved bookmark in the system browser. The link is read from the
@@ -3052,10 +3063,35 @@ fn import_failed(e: SaveError) -> AppError {
     }
 }
 
-/// The picked file: an absolute path, not too long. The path is never logged or sent back.
-fn check_import_path(path: &str) -> Result<std::path::PathBuf, AppError> {
+/// The file the owner chose in the import dialog, which the core opened (`pick_import_file`).
+/// It is the only path an import may read: the UI cannot name another one (#230). Only the newest
+/// pick counts. Never logged or sent anywhere but back to the screen that picked it.
+#[derive(Default)]
+pub struct PickedImport(Mutex<Option<std::path::PathBuf>>);
+
+impl PickedImport {
+    fn remember(&self, path: std::path::PathBuf) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
+    fn is(&self, path: &std::path::Path) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .is_some_and(|p| p == path)
+    }
+}
+
+/// The picked file: the path the owner chose in the dialog, an absolute path, not too long. A
+/// path the dialog did not give is refused. The path is never logged or sent back.
+fn check_import_path(picked: &PickedImport, path: &str) -> Result<std::path::PathBuf, AppError> {
     let p = std::path::Path::new(path);
-    if path.trim().is_empty() || path.len() > MAX_IMPORT_PATH_LEN || !p.is_absolute() {
+    if path.trim().is_empty()
+        || path.len() > MAX_IMPORT_PATH_LEN
+        || !p.is_absolute()
+        || !picked.is(p)
+    {
         return Err(AppError {
             code: "invalid_input",
             message: "Pick a file to import.".to_string(),
@@ -3089,6 +3125,41 @@ where
     )
 }
 
+/// Asks the owner for a file of links in the system dialog, which the core opens, and remembers
+/// the choice: only that path can be previewed or imported. Gives the path for the screen to show
+/// its name, or null when the owner cancelled.
+#[tauri::command]
+pub async fn pick_import_file(app: tauri::AppHandle) -> Result<Option<String>, AppError> {
+    use tauri_plugin_dialog::DialogExt;
+    let dialog_app = app.clone();
+    let picked = task_result(
+        tauri::async_runtime::spawn_blocking(move || {
+            Ok(dialog_app
+                .dialog()
+                .file()
+                .add_filter("Bookmarks or links", &["html", "htm", "txt", "jsonl"])
+                .blocking_pick_file())
+        })
+        .await,
+    )?;
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    let path = picked
+        .into_path()
+        .ok()
+        .filter(|p| p.to_str().is_some_and(|t| t.len() <= MAX_IMPORT_PATH_LEN));
+    let Some(path) = path else {
+        return Err(AppError {
+            code: "invalid_input",
+            message: "Pick a file to import.".to_string(),
+        });
+    };
+    let shown = path.to_string_lossy().into_owned();
+    app.state::<PickedImport>().remember(path);
+    Ok(Some(shown))
+}
+
 /// Reads the picked file and says what an import would do: links to add, repeats inside the
 /// file, links already saved and entries that are not links. Stores nothing.
 #[tauri::command]
@@ -3096,7 +3167,7 @@ pub async fn preview_import(
     app: tauri::AppHandle,
     path: String,
 ) -> Result<ImportPreview, AppError> {
-    let path = check_import_path(&path)?;
+    let path = check_import_path(&app.state::<PickedImport>(), &path)?;
     with_import(app, move |w| w.preview_file(&path)).await
 }
 
@@ -3108,7 +3179,7 @@ pub async fn start_import(
     path: String,
     with_summaries: bool,
 ) -> Result<ImportStatus, AppError> {
-    let path = check_import_path(&path)?;
+    let path = check_import_path(&app.state::<PickedImport>(), &path)?;
     with_import(app, move |w| w.start_file(&path, with_summaries)).await
 }
 
@@ -3176,17 +3247,43 @@ mod import_command_tests {
 
     #[test]
     fn import_commands_take_only_an_absolute_path_and_never_echo_it() {
+        let picked = PickedImport::default();
         for bad in ["", "   ", "links.txt", "./a/b.html"] {
-            let e = check_import_path(bad).unwrap_err();
+            let e = check_import_path(&picked, bad).unwrap_err();
             assert_eq!(e.code, "invalid_input");
             assert!(!e.message.contains("links.txt"));
         }
         let long = format!("/{}", "a".repeat(MAX_IMPORT_PATH_LEN));
-        assert!(check_import_path(&long).is_err());
-        assert!(check_import_path("/tmp/bookmarks.html").is_ok());
+        picked.remember(std::path::PathBuf::from(&long));
+        assert!(check_import_path(&picked, &long).is_err());
+        picked.remember(std::path::PathBuf::from("/tmp/bookmarks.html"));
+        assert!(check_import_path(&picked, "/tmp/bookmarks.html").is_ok());
         assert!(check_import_id("").is_err());
         assert!(check_import_id(&"x".repeat(MAX_IMPORT_ID_LEN + 1)).is_err());
         assert!(check_import_id("3f1c").is_ok());
+    }
+
+    #[test]
+    fn a_path_the_owner_did_not_pick_in_the_dialog_is_refused() {
+        let picked = PickedImport::default();
+        let e = check_import_path(&picked, "/etc/passwd").unwrap_err();
+        assert_eq!(e.code, "invalid_input");
+        assert!(!e.message.contains("passwd"));
+        picked.remember(std::path::PathBuf::from("/tmp/bookmarks.html"));
+        assert!(check_import_path(&picked, "/tmp/bookmarks.html").is_ok());
+        // Another path, a path inside the picked name and a relative path stay refused.
+        for bad in [
+            "/etc/passwd",
+            "/tmp/bookmarks.html/x",
+            "/tmp/../etc/passwd",
+            "bookmarks.html",
+        ] {
+            assert!(check_import_path(&picked, bad).is_err(), "{bad}");
+        }
+        // A new pick replaces the old one: only the newest file may be read.
+        picked.remember(std::path::PathBuf::from("/tmp/other.txt"));
+        assert!(check_import_path(&picked, "/tmp/bookmarks.html").is_err());
+        assert!(check_import_path(&picked, "/tmp/other.txt").is_ok());
     }
 
     #[test]

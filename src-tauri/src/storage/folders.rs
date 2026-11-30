@@ -13,6 +13,7 @@
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
 
+use super::bookmark_places::is_hidden_char;
 use super::bookmarks::{SavedBookmark, MAX_REASON_CHARS};
 use super::error::StorageError;
 use super::items::{exists_sql, invalid, ItemKind};
@@ -157,6 +158,11 @@ fn clean_folder_name(name: &str) -> Result<String, StorageError> {
     }
     if name.contains(['\n', '\r']) {
         return Err(invalid("The folder name must be one line.".to_string()));
+    }
+    if name.chars().any(is_hidden_char) {
+        return Err(invalid(
+            "The folder name cannot hold control or invisible characters.".to_string(),
+        ));
     }
     if name.chars().count() > MAX_FOLDER_CHARS {
         return Err(invalid(format!(
@@ -456,6 +462,8 @@ impl Storage {
                 for link in links {
                     restore_link(&tx, link, id, at, now)?;
                 }
+                // An import that ended this link as removed takes it back (#230).
+                super::imports::reopen_removed_item(&tx, now, id)?;
                 id
             }
         };
@@ -1050,5 +1058,28 @@ mod tests {
         s.delete_folder_at(T3, &dev.id).unwrap();
         let counts: Vec<u32> = s.list_folders().unwrap().iter().map(|f| f.count).collect();
         assert_eq!(counts, vec![1, 3], "Work, Unsorted");
+    }
+
+    #[test]
+    fn a_folder_name_with_control_or_invisible_characters_is_refused_on_create_and_rename() {
+        let (mut s, _d) = open_temp();
+        s.create_folder("Work").unwrap();
+        let mine = s.create_folder("Mine").unwrap();
+        for bad in [
+            "Wo\u{200B}rk",
+            "Mine\u{202E}",
+            "\u{FEFF}Zed",
+            "A\u{7}B",
+            "A\tB",
+        ] {
+            let msg = s.create_folder(bad).unwrap_err().to_string();
+            assert!(
+                msg.contains("control or invisible characters"),
+                "{bad:?}: {msg}"
+            );
+            assert!(s.rename_folder(&mine.id, bad).is_err(), "{bad:?}");
+        }
+        // The joiner stays allowed, as for labels (emoji and some scripts need it).
+        s.create_folder("Family \u{200D} time").unwrap();
     }
 }

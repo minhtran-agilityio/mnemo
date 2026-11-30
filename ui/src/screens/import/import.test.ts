@@ -133,6 +133,46 @@ describe("Import page", () => {
     expect(line.toLowerCase()).not.toContain("browser");
   });
 
+  it("the Check step says how many pages will be fetched and summarized, and follows the summaries box (issue 230 item 10)", async () => {
+    const { container, deps } = setup();
+    await settle();
+    button(container, "Choose a file").click();
+    await settle();
+    await settle();
+    const line = () =>
+      container.querySelector("[data-fetch-line]")?.textContent ?? "";
+    expect(line()).toBe(
+      "Mnemo will fetch and summarize 50 pages, one for each link to add.",
+    );
+    const box = container.querySelector<HTMLInputElement>(
+      'input[type="checkbox"]',
+    );
+    if (!box) throw new Error("no summaries box");
+    box.click();
+    expect(line()).toBe(
+      "Mnemo will not fetch any page. The 50 links are saved as link only.",
+    );
+    box.click();
+    expect(line()).toContain("fetch and summarize 50 pages");
+    expect(deps.startImport).not.toHaveBeenCalled();
+  });
+
+  it("the Check step of the GitHub list shows the same count", async () => {
+    const { container } = setup({
+      getPlacesRepo: vi.fn(async () => "example-owner/example-links"),
+    });
+    await settle();
+    container
+      .querySelector<HTMLInputElement>('input[type="radio"][value="github"]')
+      ?.click();
+    button(container, "Read from GitHub").click();
+    await settle();
+    await settle();
+    expect(container.querySelector("[data-fetch-line]")?.textContent).toContain(
+      "fetch and summarize 5 pages",
+    );
+  });
+
   it("checks the file before anything is stored and shows its counts", async () => {
     const { container, deps } = setup();
     await settle();

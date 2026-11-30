@@ -122,7 +122,7 @@ export function moveToTop<T extends SavedBookmark>(
 
 /**
  * The list with `b` back in it after an Undo: a bookmark already in the list is replaced in place;
- * one that is not (a delete taken back) goes where its saved date puts it, newest first.
+ * one that is not (a delete taken back) goes where its saved date and id put it, newest first.
  */
 export function restore<T extends SavedBookmark>(
   items: readonly T[],
@@ -130,7 +130,8 @@ export function restore<T extends SavedBookmark>(
 ): T[] {
   if (b.deletedAt) return items.filter((x) => x.id !== b.id);
   if (items.some((x) => x.id === b.id)) return upsert(items, b);
-  const at = items.findIndex((x) => x.createdAt < b.createdAt);
+  // The same order the list itself has: saved date, then id, newest first (`newestFirst`).
+  const at = items.findIndex((x) => newestFirst(b, x) < 0);
   const next = items.slice();
   next.splice(at < 0 ? next.length : at, 0, b);
   return next;
