@@ -195,12 +195,37 @@ function rove(current: HTMLElement): void {
   for (const row of rowsOf(current)) setRowStop(row, row === current);
 }
 
+/** A list that `createLinkView` keeps as one Tab stop (a roving tabindex). */
+function isRoving(row: HTMLElement): boolean {
+  return row.parentElement?.dataset.roving === "true";
+}
+
+/**
+ * Keeps a roving list at one reachable Tab stop: the row that holds it, else the first row. It runs
+ * again when rows or their actions come or go (Delete, a re-render), so a removed stop row never
+ * leaves the list out of the Tab order, and a row or action added later is not a stop.
+ */
+function keepOneStop(list: HTMLElement): void {
+  const first = Array.from(list.children).find(
+    (c): c is HTMLElement =>
+      c instanceof HTMLElement &&
+      c.dataset.openable === "true" &&
+      c.matches(".link-row, .compact-row"),
+  );
+  if (!first) return;
+  const rows = rowsOf(first);
+  rove(rows.find((r) => r.tabIndex === 0) ?? first);
+}
+
+/** The keys that move focus between rows. PageUp and PageDown are not handled. */
+const ROW_KEYS = ["ArrowDown", "ArrowUp", "Home", "End"];
+
 /**
  * Makes a row or card openable: its title text becomes a button (the main control), and a click on
  * the box opens too, unless it lands on an action or another control. One handler on the box, so a
  * click on the title button opens once. Enter on the focused box itself opens (Enter and Space on
  * the title button click it, so one key press opens once). A List or Compact row also takes
- * ArrowDown and ArrowUp, on the row or its title button, to move focus to the next or previous row
+ * ArrowDown, ArrowUp, Home and End, on the row or its title button, to move focus to the next, previous, first or last row
  * (issue 232).
  */
 function makeOpenable(
@@ -244,25 +269,33 @@ function makeOpenable(
   const isRow = box.matches(".link-row, .compact-row");
   box.addEventListener("keydown", (event) => {
     if (event.defaultPrevented) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
     const target = event.target as Element | null;
     if (event.key === "Enter" && target === box) {
+      // A held key repeats: one press opens once.
+      if (event.repeat) return;
       event.preventDefault();
       onOpen(item);
       return;
     }
-    if (!isRow || (event.key !== "ArrowDown" && event.key !== "ArrowUp"))
-      return;
+    if (!isRow || !ROW_KEYS.includes(event.key)) return;
     if (target !== box && !target?.matches(".link-open")) return;
     const rows = rowsOf(box);
-    const to = rows[rows.indexOf(box) + (event.key === "ArrowDown" ? 1 : -1)];
-    if (!to) return;
+    const at = rows.indexOf(box);
+    const to =
+      event.key === "Home"
+        ? rows[0]
+        : event.key === "End"
+          ? rows[rows.length - 1]
+          : rows[at + (event.key === "ArrowDown" ? 1 : -1)];
+    if (!to || to === box) return;
     event.preventDefault();
     to.focus();
   });
   if (isRow) {
     // The row the owner reaches (click, key, script) becomes the list's one Tab stop.
     box.addEventListener("focusin", () => {
-      if (box.tabIndex !== 0) rove(box);
+      if (isRoving(box) && box.tabIndex !== 0) rove(box);
     });
   } else {
     // A card is focused by a click, not by Tab (its title button is the stop), so Enter reaches it.
@@ -631,6 +664,9 @@ export function createLinkRow(
     title: item.title,
     sub: summary ?? noSummaryText(item),
     icon: Link,
+    // An openable row alone is not a Tab stop (its title button is); `createLinkView` picks the one
+    // row of a list that is.
+    focusable: !options.onOpen,
   });
   row.classList.add("link-row");
   if (options.forceState) row.classList.add(`is-${options.forceState}`);
@@ -683,7 +719,9 @@ export function createCompactRow(
   li.className = "compact-row";
   if (options.forceState) li.classList.add(`is-${options.forceState}`);
   li.dataset.status = linkStatus(item);
-  li.tabIndex = 0;
+  // An openable row alone is not a Tab stop (its title button is); `createLinkView` picks the
+  // one row of a list that is.
+  li.tabIndex = options.onOpen ? -1 : 0;
   const title = textEl(doc, "span", "row-title", item.title);
   title.title = item.title;
   li.append(title);
@@ -758,8 +796,15 @@ export function createLinkView(
         : createCompactRow(doc, i, per(i)),
     ),
   );
-  // One Tab stop in the list: the first row. The arrow keys, or a click, move it.
-  const first = ul.firstElementChild;
-  if (options.onOpen && first instanceof HTMLElement) rove(first);
+  // One Tab stop in the list: the first row. The arrow keys, or a click, move it; it is kept when
+  // a row or an action is added or removed.
+  if (options.onOpen) {
+    ul.dataset.roving = "true";
+    keepOneStop(ul);
+    new MutationObserver(() => keepOneStop(ul)).observe(ul, {
+      childList: true,
+      subtree: true,
+    });
+  }
   return ul;
 }
