@@ -599,7 +599,9 @@ test('Decision 5: Enter on a focused row or card opens the dialog of that bookma
         const t = __h.holder(${JSON.stringify(TITLE(137))});
         if (!t) return false;
         for (let e = t; e && e !== __h.main(); e = e.parentElement) {
-          if (e.tabIndex >= 0 && (e.matches('a[href], button, [tabindex], [role=button], [role=link], [role=option], [role=row], [role=article], [role=listitem], article, li'))) { e.focus(); return document.activeElement === e; }
+          // A roving tabindex (#232) keeps one row a Tab stop and the others at tabindex -1; a row or card
+          // that takes focus by script still counts as "focused", so tabindex -1 is accepted here.
+          if ((e.hasAttribute('tabindex') || e.matches('a[href], button')) && e.tabIndex >= -1 && (e.matches('a[href], button, [tabindex], [role=button], [role=link], [role=option], [role=row], [role=article], [role=listitem], article, li'))) { e.focus(); return document.activeElement === e; }
         }
         return false; })()`), `no focusable row or card holds bookmark 137 in the ${v} view`);
       await app.key('Enter');
