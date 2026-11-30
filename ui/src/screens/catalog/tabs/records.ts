@@ -384,10 +384,14 @@ function openStates(ctx: TabContext): HTMLElement {
   const items = [wiki, nullSummary, long];
   const group = el(doc, "div", "rec-wrap rec-open");
   group.append(
-    view("open + actions: List view", "list", items),
+    view(
+      "open + actions: List view (Tab once, arrows move, Enter opens)",
+      "list",
+      items,
+    ),
     view("open + actions: Cards view", "cards", items),
     view(
-      "open + actions: Compact view (actions on hover and focus)",
+      "open + actions: Compact view (Tab once, arrows move, actions on hover and focus)",
       "compact",
       items,
     ),
