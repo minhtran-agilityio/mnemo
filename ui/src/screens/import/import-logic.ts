@@ -11,7 +11,7 @@ import type {
 /** The page's title and the line under it (the prototype's words). */
 export const PAGE_TITLE = "Import bookmarks";
 export const PAGE_CONTEXT =
-  "Bring your old pile from a browser. Each link is saved and filed like a link you paste.";
+  "Bring your old pile of links. Each link is saved and filed like a link you paste.";
 
 /** What the first step asks for. */
 export const PICK_TEXT =

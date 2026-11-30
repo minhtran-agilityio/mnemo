@@ -197,7 +197,7 @@ export function renderBookmarks(
     // The way to the Import bookmarks page (#29), as in the prototype.
     actions: [
       createButton(doc, {
-        label: "Import from a browser",
+        label: "Import bookmarks",
         onClick: () => deps.openImport(),
       }),
     ],
