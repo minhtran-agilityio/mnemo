@@ -5,6 +5,7 @@ import { type BookmarksDeps, renderBookmarks } from "./bookmarks";
 import {
   actionsFor,
   moveToTop,
+  newestFirst,
   restore,
   savedDate,
   toLinkItem,
@@ -897,6 +898,20 @@ test("restore puts a deleted link back by its date, and replaces one that is the
   expect(restore([a, b], c).map((x) => x.id)).toEqual(["a", "b", "c"]);
   expect(restore([b, c], a).map((x) => x.id)).toEqual(["a", "b", "c"]);
   expect(restore([a, b], { ...b, folder: "X" })[1]?.folder).toBe("X");
+});
+
+test("restore keeps the list's order for links saved at the same moment: date, then id, newest first (issue 230 item 6)", () => {
+  const at = "2026-11-25T10:00:00Z";
+  const x3 = bm({ id: "x3", createdAt: at });
+  const x2 = bm({ id: "x2", createdAt: at });
+  const x1 = bm({ id: "x1", createdAt: at });
+  expect(restore([x3, x1], x2).map((x) => x.id)).toEqual(["x3", "x2", "x1"]);
+  expect(restore([x2, x1], x3).map((x) => x.id)).toEqual(["x3", "x2", "x1"]);
+  expect(restore([x3, x2], x1).map((x) => x.id)).toEqual(["x3", "x2", "x1"]);
+  // The result is the same order the list itself gives.
+  expect(restore([x3, x1], x2).map((x) => x.id)).toEqual(
+    [x1, x2, x3].sort(newestFirst).map((x) => x.id),
+  );
 });
 
 test("only one move, delete or Undo runs at a time, so a toast always names the step the core holds", async () => {

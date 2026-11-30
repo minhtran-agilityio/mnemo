@@ -76,7 +76,7 @@ pub(super) fn is_hidden_char(c: char) -> bool {
 
 /// A text of the list on one line: line breaks and tabs become spaces, other hidden characters
 /// are left out, and the ends are trimmed. `None` when nothing is left.
-fn plain_text(text: &str) -> Option<String> {
+pub(super) fn plain_text(text: &str) -> Option<String> {
     let text: String = text
         .chars()
         .filter_map(|c| match c {
@@ -911,6 +911,30 @@ mod tests {
         // The category and the new tag could not be made; the tag that exists is kept.
         assert_eq!(view.tags_dropped, 2);
         assert_eq!(by_url(&s, "example.org/full").tags, vec!["filler-3"]);
+    }
+
+    #[test]
+    fn bookmark_places_preview_counts_labels_that_pass_the_label_limit_as_the_import_does() {
+        let (mut s, _dir) = open_temp();
+        for i in 0..MAX_LABELS {
+            s.create_label(None, &format!("filler-{i}")).unwrap();
+        }
+        let file = parse(&[
+            line(
+                "https://example.org/full",
+                r#","category":"New/Thing","tags":["filler-3","brand-new"]"#,
+            ),
+            // The same new tag again does not make room: it is dropped here too.
+            line("https://example.org/full2", r#","tags":["brand-new"]"#),
+        ]);
+        let before = (all(&s).len(), s.list_labels().unwrap().len());
+        let preview = s.preview_import(&file).unwrap();
+        assert_eq!(preview.tags_dropped, 3);
+        // The preview stores nothing.
+        assert_eq!((all(&s).len(), s.list_labels().unwrap().len()), before);
+        // The figure at the end of the import is the one the Check step showed.
+        let view = s.start_import(&file, false).unwrap();
+        assert_eq!(view.tags_dropped, preview.tags_dropped);
     }
 
     fn summary(tags: &[&str]) -> BookmarkSummary {

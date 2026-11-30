@@ -5,6 +5,7 @@ import {
   countsText,
   doneText,
   droppedLine,
+  fetchLine,
   foundLine,
   foundText,
   importAction,
@@ -311,5 +312,31 @@ describe("Import from the bookmark-places list (ticket 204)", () => {
 
   it("offers a file and the GitHub list", () => {
     expect(SOURCE_CHOICES.map((c) => c.value)).toEqual(["file", "github"]);
+  });
+});
+
+describe("fetchLine (issue 230 item 10)", () => {
+  it("says how many pages will be fetched and summarized", () => {
+    expect(fetchLine(50, true)).toBe(
+      "Mnemo will fetch and summarize 50 pages, one for each link to add.",
+    );
+    expect(fetchLine(1, true)).toBe(
+      "Mnemo will fetch and summarize 1 page, one for each link to add.",
+    );
+    expect(fetchLine(1200, true)).toContain("1,200 pages");
+  });
+
+  it("says no page is fetched when summaries are off", () => {
+    expect(fetchLine(50, false)).toBe(
+      "Mnemo will not fetch any page. The 50 links are saved as link only.",
+    );
+    expect(fetchLine(1, false)).toBe(
+      "Mnemo will not fetch any page. The 1 link is saved as link only.",
+    );
+  });
+
+  it("says nothing when there is nothing to add", () => {
+    expect(fetchLine(0, true)).toBeNull();
+    expect(fetchLine(0, false)).toBeNull();
   });
 });

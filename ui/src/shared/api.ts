@@ -939,19 +939,10 @@ export interface ImportRetry {
  * Asks the owner for a file of links: a browser bookmarks export, a text file, or a links.jsonl
  * file of the bookmark-places list (ticket 204).
  */
-export async function pickImportFile(): Promise<string | null> {
-  const { open } = await import("@tauri-apps/plugin-dialog");
-  const picked = await open({
-    directory: false,
-    multiple: false,
-    filters: [
-      {
-        name: "Bookmarks or links",
-        extensions: ["html", "htm", "txt", "jsonl"],
-      },
-    ],
-  });
-  return typeof picked === "string" ? picked : null;
+export function pickImportFile(): Promise<string | null> {
+  // The core opens the dialog and remembers the choice: only that path can be previewed or
+  // imported (issue 230).
+  return invoke<string | null>("pick_import_file");
 }
 
 /** Reads the picked file in the core and counts what an import would do. Stores nothing. */

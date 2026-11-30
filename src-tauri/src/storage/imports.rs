@@ -14,7 +14,8 @@
 //!
 //! A `links.jsonl` of the bookmark-places list (#204) is the third kind (`bookmark_places.rs`): the
 //! same check and the same counts, and each link also keeps its real date, its note as the reason,
-//! its category label and its tags.//!
+//! its category label and its tags.
+//!
 //! The import state survives a restart: `pause_running_imports_at`, at open, turns an import a
 //! closed app left running into paused (`closed`), with all its counts kept.
 
@@ -23,10 +24,10 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use super::bookmark_places::{attach_labels, is_places, parse_places, PlaceDetails};
+use super::bookmark_places::{attach_labels, is_places, parse_places, plain_text, PlaceDetails};
 use super::bookmarks::{checked_link, insert_link_on, live_key_exists};
 use super::error::StorageError;
 use super::items::invalid;
@@ -172,7 +173,8 @@ pub struct ImportPreview {
     pub already_saved: u32,
     pub not_links: u32,
     /// Labels of the links to add that are left out: tags past the limit of 6 labels on a link
-    /// (the category counts as one), and names that are not valid labels. Only a
+    /// (the category counts as one), names that are not valid labels, and labels Mnemo has no
+    /// room to make (the label limit). The end of the import shows the same number. Only a
     /// bookmark-places list has any.
     pub tags_dropped: u32,
 }
@@ -281,11 +283,75 @@ const STOP_RUN_SQL: &str =
 const STOP_ITEMS_SQL: &str = "UPDATE import_item SET state = 'stopped', updated_at = ?2
      WHERE import_id = ?1 AND state = 'waiting'";
 
+// The import item of bookmark ?1 that ended as removed, with its import and that import's state.
+const REMOVED_ITEM_SQL: &str = "SELECT i.id, i.import_id, r.state FROM import_item i
+     JOIN import_run r ON r.id = i.import_id
+     WHERE i.bookmark_id = ?1 AND i.state = 'removed' AND i.deleted_at IS NULL
+       AND r.deleted_at IS NULL
+     ORDER BY i.created_at DESC, i.rowid DESC LIMIT 1";
+const REOPEN_ITEM_SQL: &str = "UPDATE import_item SET state = ?3, updated_at = ?2
+     WHERE id = ?1 AND state = 'removed'";
+const LATEST_ID_SQL: &str =
+    "SELECT id FROM import_run WHERE deleted_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1";
+
 const PAUSE_RUNNING_SQL: &str =
     "UPDATE import_run SET state = 'paused', paused_by = 'closed', updated_at = ?1
      WHERE state = 'running' AND deleted_at IS NULL";
 
 // ---- Reading the file ----
+
+/// The owner took back the delete of bookmark `bookmark_id`, in the caller's open transaction. A
+/// link its import ended as removed is not stuck: it waits for its summary again. In a running or
+/// paused import it just waits. A finished import is run again, but only when it is the newest
+/// import and no other import is unfinished; in a stopped import (or when it cannot run again) the
+/// link stays link only, which is what that import's "stop" already meant. The caller wakes the
+/// scheduler.
+pub(super) fn reopen_removed_item(
+    tx: &Transaction<'_>,
+    now: &str,
+    bookmark_id: &str,
+) -> Result<(), StorageError> {
+    let Some((item, import, state)) = tx
+        .query_row(REMOVED_ITEM_SQL, [bookmark_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let (item_state, restart) = match ImportState::parse(&state) {
+        Some(ImportState::Running | ImportState::Paused) => (ItemState::Waiting, false),
+        Some(ImportState::Finished) => {
+            let unfinished: bool = tx.query_row(UNFINISHED_SQL, [], |r| r.get(0))?;
+            let latest: Option<String> =
+                tx.query_row(LATEST_ID_SQL, [], |r| r.get(0)).optional()?;
+            if !unfinished && latest.as_deref() == Some(import.as_str()) {
+                (ItemState::Waiting, true)
+            } else {
+                (ItemState::Stopped, false)
+            }
+        }
+        _ => (ItemState::Stopped, false),
+    };
+    tx.execute(REOPEN_ITEM_SQL, params![item, now, item_state.as_str()])?;
+    if restart {
+        tx.execute(
+            SET_STATE_SQL,
+            params![
+                import,
+                now,
+                ImportState::Running.as_str(),
+                None::<&str>,
+                ImportState::Finished.as_str()
+            ],
+        )?;
+    }
+    Ok(())
+}
 
 /// The text of the file at `path`: at most `max_bytes`, UTF-8. Every refusal is a plain
 /// `Invalid` message without the path.
@@ -395,8 +461,8 @@ mod html {
                 if entries.len() > self.limits.max_entries {
                     return;
                 }
-                let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                let title = (!title.is_empty()).then_some(title);
+                // The same cleaning as a links.jsonl title: no hidden or direction characters.
+                let title = super::plain_text(&text);
                 entries.push(Entry {
                     text: href,
                     title,
@@ -586,15 +652,26 @@ impl Storage {
     pub fn preview_import(&self, file: &ImportFile) -> Result<ImportPreview, StorageError> {
         let mut already_saved = 0;
         let mut tags_dropped = 0;
+        // The labels are tried exactly as the import will make them (a label may not be made past
+        // the label limit), in a transaction that is never committed: the count at the end of
+        // the import is the one shown here, and nothing is stored.
+        let now = now_iso();
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         for link in &file.links {
             if let Some(key) = &link.key {
-                if live_key_exists(&self.conn, key)? {
+                if live_key_exists(&tx, key)? {
                     already_saved += 1;
                     continue;
                 }
             }
-            tags_dropped += link.details.as_ref().map_or(0, |d| d.dropped);
+            let Some(d) = link.details.as_ref() else {
+                continue;
+            };
+            let bookmark_id =
+                insert_link_on(&tx, &now, &link.url, link.key.as_deref(), None, None, None)?;
+            tags_dropped += d.dropped + attach_labels(&tx, &now, &bookmark_id, d)?;
         }
+        tx.rollback()?;
         Ok(ImportPreview {
             file_name: file.file_name.clone(),
             found: file.found,
@@ -1356,5 +1433,83 @@ mod tests {
         // The link that was being read is back to "no summary yet" and still waits.
         let b = s.get_saved_bookmark(&items[2].bookmark_id).unwrap();
         assert_eq!(b.summary_status, SummaryStatus::Pending);
+    }
+
+    /// The import with one link deleted by the owner and ended as removed, the rest done.
+    fn import_with_removed_link(s: &mut Storage) -> (String, String) {
+        let file = read_import_file(&fixture("lib-03-links.txt"), LIMITS).unwrap();
+        let id = s.start_import_at(T, &file, true).unwrap().base.id;
+        let items = s.waiting_import_items(&id, 10).unwrap();
+        s.delete_saved_bookmark_at(T2, &items[0].bookmark_id)
+            .unwrap();
+        s.end_import_item_at(T2, &items[0].id, ItemState::Removed)
+            .unwrap();
+        for item in &items[1..] {
+            s.end_import_item_at(T2, &item.id, ItemState::Done).unwrap();
+        }
+        let v = s.finish_import_if_done_at(T2, &id).unwrap();
+        assert_eq!((v.removed, v.state), (1, ImportState::Finished));
+        (id, items[0].bookmark_id.clone())
+    }
+
+    #[test]
+    fn undo_of_a_delete_during_an_import_makes_the_link_wait_for_its_summary_again() {
+        let (mut s, _dir) = open_temp();
+        let (id, bookmark) = import_with_removed_link(&mut s);
+        s.undo_last_at("2026-01-03T00:00:00Z").unwrap();
+        let v = s.get_import(&id).unwrap();
+        assert_eq!(
+            (v.removed, v.waiting, v.state),
+            (0, 1, ImportState::Running)
+        );
+        let waiting = s.waiting_import_items(&id, 10).unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].bookmark_id, bookmark);
+    }
+
+    #[test]
+    fn undo_of_a_delete_in_a_stopped_import_leaves_the_link_link_only_and_not_removed() {
+        let (mut s, _dir) = open_temp();
+        let file = read_import_file(&fixture("lib-03-links.txt"), LIMITS).unwrap();
+        let id = s.start_import_at(T, &file, true).unwrap().base.id;
+        let items = s.waiting_import_items(&id, 10).unwrap();
+        s.delete_saved_bookmark_at(T2, &items[0].bookmark_id)
+            .unwrap();
+        s.end_import_item_at(T2, &items[0].id, ItemState::Removed)
+            .unwrap();
+        s.stop_import_at(T2, &id).unwrap();
+        s.undo_last_at("2026-01-03T00:00:00Z").unwrap();
+        let v = s.get_import(&id).unwrap();
+        assert_eq!(
+            (v.removed, v.waiting, v.state),
+            (0, 0, ImportState::Stopped)
+        );
+    }
+
+    #[test]
+    fn undo_of_a_delete_does_not_restart_an_older_import_when_a_newer_one_exists() {
+        let (mut s, dir) = open_temp();
+        let (old, _) = import_with_removed_link(&mut s);
+        let path = write(&dir, "newer.txt", "https://example.org/newer\n");
+        let file = read_import_file(&path, LIMITS).unwrap();
+        s.start_import_at("2026-01-02T12:00:00Z", &file, false)
+            .unwrap();
+        s.undo_last_at("2026-01-03T00:00:00Z").unwrap();
+        let v = s.get_import(&old).unwrap();
+        assert_eq!(
+            (v.removed, v.waiting, v.state),
+            (0, 0, ImportState::Finished)
+        );
+    }
+
+    #[test]
+    fn a_title_from_a_browser_export_loses_invisible_and_direction_characters() {
+        let (_s, dir) = open_temp();
+        let html = "<A HREF=\"https://example.org/a\">Pay\u{202E}pal\u{200B} ok\u{FEFF}\n  now</A>\
+                    <A HREF=\"https://example.org/b\">\u{200B}\u{202E}</A>";
+        let file = read_import_file(&write(&dir, "b.html", html), LIMITS).unwrap();
+        assert_eq!(file.links[0].title.as_deref(), Some("Paypal ok now"));
+        // A title that is only hidden characters is no title.
+        assert_eq!(file.links[1].title, None);
     }
 }

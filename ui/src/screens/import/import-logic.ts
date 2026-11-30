@@ -108,6 +108,22 @@ export function previewLines(p: ImportPreview): CountLine[] {
   ];
 }
 
+/**
+ * The Check step's line on what the import will do with the web (issue 230 item 10): one page is
+ * fetched and summarized for each link to add, unless "Import without summaries" is ticked. A big
+ * import is then a conscious choice. Null when there is nothing to add.
+ */
+export function fetchLine(
+  toAdd: number,
+  withSummaries: boolean,
+): string | null {
+  if (toAdd <= 0) return null;
+  const n = toAdd.toLocaleString("en-US");
+  if (withSummaries)
+    return `Mnemo will fetch and summarize ${n} ${toAdd === 1 ? "page" : "pages"}, one for each link to add.`;
+  return `Mnemo will not fetch any page. The ${links(toAdd)} ${toAdd === 1 ? "is" : "are"} saved as link only.`;
+}
+
 /** The confirm button's label, or why there is nothing to import. */
 export function confirmAction(p: ImportPreview): {
   label: string;

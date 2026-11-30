@@ -1538,6 +1538,28 @@ mod tests {
     }
 
     #[test]
+    fn a_link_deleted_during_the_import_is_summarized_after_the_owner_undoes_the_delete() {
+        let w = world(FakeResult::Valid(GOOD.into()));
+        w.control.pause().unwrap();
+        let id = w.worker.start(&w.links(3), true).unwrap().import.base.id;
+        {
+            let mut s = w.store.lock().unwrap();
+            let items = s.waiting_import_items(&id, 3).unwrap();
+            s.delete_saved_bookmark(&items[0].bookmark_id).unwrap();
+        }
+        w.control.resume().unwrap();
+        let end = w.until("the end", |s| s.import.state == ImportState::Finished);
+        assert_eq!((World::counts(&end), end.import.removed), ((2, 0, 0), 1));
+        w.store.lock().unwrap().undo_last().unwrap();
+        w.worker.kick();
+        let end = w.until("the restored link is done", |s| {
+            s.import.state == ImportState::Finished && s.import.done == 3
+        });
+        assert_eq!((World::counts(&end), end.import.removed), ((3, 0, 0), 0));
+        assert_eq!(w.fake.starts(), 3);
+    }
+
+    #[test]
     fn an_owner_run_that_ends_before_the_worker_holds_the_link_never_leaves_it_held() {
         let w = world(FakeResult::Valid(GOOD.into()));
         // The worker noted the count, saw the bookmark reading, and the owner's run ended
